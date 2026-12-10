@@ -1,0 +1,287 @@
+import { z } from 'zod';
+import {
+  ApprovalDecisionSchema,
+  GoalActivationSchema,
+  GoalPhaseSchema,
+  PermissionPresetSchema,
+  PlanPhaseSchema,
+} from './permissions.js';
+
+/** 日志行的公共字段。 */
+const eventBase = {
+  seq: z.number().int().nonnegative(),
+  timestamp: z.string(),
+  id: z.string(),
+};
+
+export const TurnEndReasonSchema = z.enum([
+  'completed',
+  'cancelled',
+  'error',
+  'budget_exhausted',
+]);
+export type TurnEndReason = z.infer<typeof TurnEndReasonSchema>;
+
+export const ToolCallSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  args: z.record(z.unknown()).default({}),
+});
+export type ToolCall = z.infer<typeof ToolCallSchema>;
+
+export const UsageSchema = z.object({
+  inputTokens: z.number().optional(),
+  outputTokens: z.number().optional(),
+  totalTokens: z.number().optional(),
+});
+export type Usage = z.infer<typeof UsageSchema>;
+
+/* ------------------------------------------------------------------ */
+/* 持久化事件（写入 log.jsonl）                                          */
+/* ------------------------------------------------------------------ */
+
+export const SessionCreatedEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('session/created'),
+  mode: z.enum(['chat', 'build']),
+  workspacePath: z.string(),
+  title: z.string().optional(),
+  parentSessionId: z.string().optional(),
+});
+
+export const PermissionChangeEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('permission/change'),
+  preset: PermissionPresetSchema,
+});
+
+export const ModelChangeEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('model/change'),
+  providerId: z.string(),
+  modelId: z.string(),
+});
+
+export const TurnStartEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('turn/start'),
+  turnId: z.string(),
+  prompt: z.string(),
+  source: z.enum(['user', 'goal', 'cron', 'plugin']).default('user'),
+});
+
+export const StepStartEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('step/start'),
+  turnId: z.string(),
+  stepId: z.string(),
+  index: z.number().int(),
+});
+
+export const StepEndEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('step/end'),
+  turnId: z.string(),
+  stepId: z.string(),
+  index: z.number().int(),
+  reason: TurnEndReasonSchema.default('completed'),
+});
+
+export const TurnEndEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('turn/end'),
+  turnId: z.string(),
+  reason: TurnEndReasonSchema,
+  error: z.string().optional(),
+});
+
+export const SystemSnapshotEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('system/snapshot'),
+  content: z.string(),
+});
+
+export const ContextCompactedEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('context/compacted'),
+  summary: z.string(),
+  replacedMessages: z.number().int().default(0),
+});
+
+export const UserMessageEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('user/message'),
+  content: z.string(),
+  source: z.enum(['user', 'goal', 'cron', 'plugin']).default('user'),
+});
+
+export const AssistantMessageEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('assistant/message'),
+  content: z.string().default(''),
+  reasoning: z.string().optional(),
+  toolCalls: z.array(ToolCallSchema).default([]),
+  usage: UsageSchema.optional(),
+});
+
+export const ToolCallEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('tool/call'),
+  turnId: z.string(),
+  stepId: z.string(),
+  callId: z.string(),
+  name: z.string(),
+  args: z.record(z.unknown()).default({}),
+});
+
+export const ToolResultEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('tool/result'),
+  turnId: z.string(),
+  stepId: z.string(),
+  callId: z.string(),
+  name: z.string(),
+  content: z.string().default(''),
+  isError: z.boolean().default(false),
+  durationMs: z.number().optional(),
+  spillPath: z.string().optional(),
+});
+
+export const PlanChangeEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('plan/change'),
+  phase: PlanPhaseSchema,
+  title: z.string().optional(),
+  markdownPlan: z.string().optional(),
+  feedback: z.string().optional(),
+});
+
+export const ApprovalAskedEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('approval/asked'),
+  turnId: z.string().optional(),
+  stepId: z.string().optional(),
+  callId: z.string().optional(),
+  approvalId: z.string(),
+  toolName: z.string(),
+  title: z.string(),
+  detail: z.string().default(''),
+  reason: z.string(),
+  target: z.string().optional(),
+  params: z.record(z.unknown()).default({}),
+});
+
+export const ApprovalDecidedEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('approval/decided'),
+  approvalId: z.string(),
+  decision: ApprovalDecisionSchema,
+  note: z.string().optional(),
+});
+
+export const GoalChangeEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('goal/change'),
+  phase: GoalPhaseSchema,
+  goal: z.string(),
+  summary: z.string().optional(),
+  roundsStarted: z.number().int().default(0),
+  maxRounds: z.number().int().default(50),
+  activation: GoalActivationSchema,
+});
+
+export const GoalRoundEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('goal/round'),
+  round: z.number().int(),
+  maxRounds: z.number().int(),
+  prompt: z.string(),
+});
+
+export const SubagentSpawnedEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('subagent/spawned'),
+  parentSessionId: z.string(),
+  subSessionId: z.string(),
+  role: z.string(),
+  prompt: z.string(),
+  mode: z.enum(['read-only', 'inherit', 'worktree']),
+  depth: z.number().int(),
+});
+
+export const SubagentCompletedEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('subagent/completed'),
+  parentSessionId: z.string(),
+  subSessionId: z.string(),
+  role: z.string(),
+  status: z.enum(['completed', 'failed', 'cancelled']),
+  summary: z.string().default(''),
+  worktreePath: z.string().optional(),
+  diffStat: z.string().optional(),
+});
+
+export const SessionEventSchema = z.discriminatedUnion('type', [
+  SessionCreatedEventSchema,
+  PermissionChangeEventSchema,
+  ModelChangeEventSchema,
+  TurnStartEventSchema,
+  StepStartEventSchema,
+  StepEndEventSchema,
+  TurnEndEventSchema,
+  SystemSnapshotEventSchema,
+  ContextCompactedEventSchema,
+  UserMessageEventSchema,
+  AssistantMessageEventSchema,
+  ToolCallEventSchema,
+  ToolResultEventSchema,
+  PlanChangeEventSchema,
+  ApprovalAskedEventSchema,
+  ApprovalDecidedEventSchema,
+  GoalChangeEventSchema,
+  GoalRoundEventSchema,
+  SubagentSpawnedEventSchema,
+  SubagentCompletedEventSchema,
+]);
+export type SessionEvent = z.infer<typeof SessionEventSchema>;
+export type SessionEventType = SessionEvent['type'];
+
+/* ------------------------------------------------------------------ */
+/* 实时流事件（仅 SSE 推送，不落盘；聚合后写入 assistant/message）        */
+/* ------------------------------------------------------------------ */
+
+export const RuntimeStreamEventSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('runtime/text-delta'),
+    sessionId: z.string(),
+    turnId: z.string(),
+    stepId: z.string(),
+    delta: z.string(),
+  }),
+  z.object({
+    type: z.literal('runtime/reasoning-delta'),
+    sessionId: z.string(),
+    turnId: z.string(),
+    stepId: z.string(),
+    delta: z.string(),
+  }),
+  z.object({
+    type: z.literal('runtime/tool-progress'),
+    sessionId: z.string(),
+    turnId: z.string(),
+    stepId: z.string(),
+    callId: z.string(),
+    name: z.string(),
+    phase: z.enum(['start', 'progress', 'end']),
+    detail: z.string().optional(),
+    durationMs: z.number().optional(),
+    isError: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal('runtime/session-state'),
+    sessionId: z.string(),
+    view: z.unknown(),
+  }),
+]);
+export type RuntimeStreamEvent = z.infer<typeof RuntimeStreamEventSchema>;
+export type RuntimeStreamEventType = RuntimeStreamEvent['type'];

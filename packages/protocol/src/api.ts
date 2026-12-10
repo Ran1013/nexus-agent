@@ -1,0 +1,199 @@
+import { z } from 'zod';
+import {
+  ApprovalRequestSchema,
+  GoalStateSchema,
+  PermissionPresetSchema,
+  PlanStateSchema,
+} from './permissions.js';
+import { CronTaskSchema, ProviderViewSchema, SettingsSchema } from './config.js';
+
+/* ---------------------------- 会话视图 ---------------------------- */
+
+export const ToolStepViewSchema = z.object({
+  callId: z.string(),
+  name: z.string(),
+  args: z.record(z.unknown()).default({}),
+  status: z.enum(['running', 'done', 'error']),
+  content: z.string().default(''),
+  isError: z.boolean().default(false),
+  durationMs: z.number().optional(),
+  spillPath: z.string().optional(),
+  subagent: z
+    .object({
+      subSessionId: z.string(),
+      role: z.string(),
+      status: z.enum(['completed', 'failed', 'cancelled', 'running']),
+      summary: z.string().default(''),
+      worktreePath: z.string().optional(),
+      diffStat: z.string().optional(),
+    })
+    .optional(),
+});
+export type ToolStepView = z.infer<typeof ToolStepViewSchema>;
+
+export const MessageViewSchema = z.object({
+  id: z.string(),
+  role: z.enum(['user', 'assistant', 'system']),
+  content: z.string(),
+  reasoning: z.string().optional(),
+  toolSteps: z.array(ToolStepViewSchema).default([]),
+  source: z.enum(['user', 'goal', 'cron', 'plugin']).optional(),
+  timestamp: z.string(),
+});
+export type MessageView = z.infer<typeof MessageViewSchema>;
+
+export const QuestionViewSchema = z.object({
+  questionId: z.string(),
+  toolCallId: z.string(),
+  prompt: z.string(),
+  options: z.array(z.object({ label: z.string(), value: z.string() })).default([]),
+  multiple: z.boolean().default(false),
+});
+export type QuestionView = z.infer<typeof QuestionViewSchema>;
+
+export const SessionViewSchema = z.object({
+  sessionId: z.string(),
+  mode: z.enum(['chat', 'build']),
+  workspacePath: z.string(),
+  title: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  status: z.enum(['idle', 'running', 'waiting-approval', 'waiting-question', 'waiting-plan', 'error']),
+  permissionPreset: PermissionPresetSchema,
+  providerId: z.string().nullable(),
+  modelId: z.string().nullable(),
+  plan: PlanStateSchema,
+  goal: GoalStateSchema,
+  messages: z.array(MessageViewSchema).default([]),
+  pendingApproval: ApprovalRequestSchema.nullable().default(null),
+  pendingQuestion: QuestionViewSchema.nullable().default(null),
+  parentSessionId: z.string().nullable().default(null),
+});
+export type SessionView = z.infer<typeof SessionViewSchema>;
+
+export const SessionSummarySchema = z.object({
+  sessionId: z.string(),
+  mode: z.enum(['chat', 'build']),
+  workspacePath: z.string(),
+  title: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  status: z.enum(['idle', 'running', 'waiting-approval', 'waiting-question', 'waiting-plan', 'error']),
+  messageCount: z.number().int().default(0),
+  hasPendingApproval: z.boolean().default(false),
+  parentSessionId: z.string().nullable().default(null),
+});
+export type SessionSummary = z.infer<typeof SessionSummarySchema>;
+
+/* ---------------------------- 请求体 ---------------------------- */
+
+export const CreateSessionRequestSchema = z.object({
+  mode: z.enum(['chat', 'build']).default('chat'),
+  workspacePath: z.string().optional(),
+  title: z.string().optional(),
+});
+export type CreateSessionRequest = z.infer<typeof CreateSessionRequestSchema>;
+
+export const SubmitRequestSchema = z.object({
+  content: z.string().min(1),
+});
+export type SubmitRequest = z.infer<typeof SubmitRequestSchema>;
+
+export const ApprovalDecisionRequestSchema = z.object({
+  decision: z.enum(['allowed-once', 'rejected']),
+  note: z.string().optional(),
+});
+export type ApprovalDecisionRequest = z.infer<typeof ApprovalDecisionRequestSchema>;
+
+export const QuestionAnswerRequestSchema = z.object({
+  answer: z.union([z.string(), z.array(z.string())]),
+});
+export type QuestionAnswerRequest = z.infer<typeof QuestionAnswerRequestSchema>;
+
+export const PlanDecisionRequestSchema = z.object({
+  decision: z.enum(['approve', 'revise']),
+  feedback: z.string().optional(),
+});
+export type PlanDecisionRequest = z.infer<typeof PlanDecisionRequestSchema>;
+
+export const ProviderUpsertRequestSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  protocol: z.enum(['openai', 'anthropic']),
+  baseUrl: z.string().min(1),
+  apiKey: z.string().optional(),
+  headers: z.record(z.string()).optional(),
+  models: z
+    .array(
+      z.object({
+        id: z.string(),
+        name: z.string().optional(),
+        contextWindow: z.number().int().optional(),
+        maxOutputTokens: z.number().int().optional(),
+        supportsTools: z.boolean().optional(),
+        supportsReasoning: z.boolean().optional(),
+      }),
+    )
+    .optional(),
+  enabled: z.boolean().optional(),
+});
+export type ProviderUpsertRequest = z.infer<typeof ProviderUpsertRequestSchema>;
+
+export const TestModelRequestSchema = z.object({
+  providerId: z.string(),
+  modelId: z.string().optional(),
+});
+export type TestModelRequest = z.infer<typeof TestModelRequestSchema>;
+
+export const McpServerUpsertSchema = z.object({
+  name: z.string().min(1),
+  transport: z.enum(['stdio', 'http', 'sse']),
+  command: z.string().optional(),
+  args: z.array(z.string()).optional(),
+  env: z.record(z.string()).optional(),
+  url: z.string().optional(),
+  headers: z.record(z.string()).optional(),
+  enabled: z.boolean().optional(),
+});
+export type McpServerUpsert = z.infer<typeof McpServerUpsertSchema>;
+
+export const CronUpsertSchema = z.object({
+  id: z.string().optional(),
+  name: z.string().min(1),
+  cronExpr: z.string().min(1),
+  prompt: z.string().min(1),
+  workspacePath: z.string().nullable().optional(),
+  sessionId: z.string().nullable().optional(),
+  permissionPreset: z.enum(['read-only', 'workspace-write', 'danger-full-access']).optional(),
+  enabled: z.boolean().optional(),
+});
+export type CronUpsert = z.infer<typeof CronUpsertSchema>;
+
+export const UpdateSettingsRequestSchema = SettingsSchema.partial();
+export type UpdateSettingsRequest = z.infer<typeof UpdateSettingsRequestSchema>;
+
+export const SkillSummarySchema = z.object({
+  name: z.string(),
+  description: z.string().default(''),
+  source: z.enum(['project', 'user']),
+  path: z.string(),
+});
+export type SkillSummary = z.infer<typeof SkillSummarySchema>;
+
+export const ProvidersResponseSchema = z.object({
+  providers: z.array(ProviderViewSchema),
+});
+export type ProvidersResponse = z.infer<typeof ProvidersResponseSchema>;
+
+export const CronListResponseSchema = z.object({
+  tasks: z.array(CronTaskSchema),
+});
+export type CronListResponse = z.infer<typeof CronListResponseSchema>;
+
+export const HealthResponseSchema = z.object({
+  ok: z.literal(true),
+  version: z.string(),
+  pid: z.number().int(),
+  startedAt: z.string(),
+});
+export type HealthResponse = z.infer<typeof HealthResponseSchema>;

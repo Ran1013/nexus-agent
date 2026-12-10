@@ -1,0 +1,28 @@
+{
+  "name": "nexus-agent",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Nexus Agent — 本地可扩展 AI Agent 工具（CLI + 本地 Web 双入口）",
+  "engines": {
+    "node": ">=22",
+    "pnpm": ">=9"
+  },
+  "packageManager": "pnpm@12.18.0",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build": "pnpm -r --workspace-concurrency=1 build",
+    "typecheck": "pnpm -r --workspace-concurrency=1 build && pnpm -r --workspace-concurrency=1 typecheck",
+    "test": "pnpm -r --workspace-concurrency=1 build && pnpm -r --workspace-concurrency=1 test",
+    "install:fallback": "node scripts/install-fallback.mjs",
+    "dev": "pnpm -r --parallel --filter \"./packages/**\" dev",
+    "verify": "node scripts/verify-delivery.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "^5.6.3",
+    "vitest": "^2.1.8"
+  }
+}

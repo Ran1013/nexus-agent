@@ -1,0 +1,782 @@
+import { create } from 'zustand';
+import type {
+  CronTask,
+  McpServerConfig,
+  PermissionPreset,
+  ProviderView,
+  RuntimeStreamEvent,
+  SessionSummary,
+  SessionView,
+  Settings,
+  SkillSummary,
+  ToolStepView,
+} from '@nexus/protocol';
+import {
+  api,
+  clearToken,
+  extractTokenFromHash,
+  openSessionStream,
+  readToken,
+  writeToken,
+} from '../api';
+
+export type NavKey = 'chat' | 'cron' | 'capabilities' | 'settings';
+
+export interface Toast {
+  id: number;
+  kind: 'error' | 'success' | 'info';
+  text: string;
+}
+
+export interface StreamBuffer {
+  turnId: string;
+  text: string;
+  reasoning: string;
+  tools: ToolStepView[];
+}
+
+export interface ModelFormState {
+  id: string;
+  name: string;
+  protocol: 'openai' | 'anthropic';
+  baseUrl: string;
+  apiKey: string;
+  models: string;
+}
+
+export interface McpFormState {
+  name: string;
+  transport: 'stdio' | 'http' | 'sse';
+  command: string;
+  args: string;
+  url: string;
+  env: string;
+}
+
+export interface CronFormState {
+  name: string;
+  cronExpr: string;
+  prompt: string;
+  workspacePath: string;
+  permissionPreset: PermissionPreset;
+  enabled: boolean;
+}
+
+const emptyModelForm: ModelFormState = {
+  id: '',
+  name: '',
+  protocol: 'openai',
+  baseUrl: '',
+  apiKey: '',
+  models: '',
+};
+
+const emptyMcpForm: McpFormState = {
+  name: '',
+  transport: 'stdio',
+  command: '',
+  args: '',
+  url: '',
+  env: '',
+};
+
+const emptyCronForm: CronFormState = {
+  name: '',
+  cronExpr: '',
+  prompt: '',
+  workspacePath: '',
+  permissionPreset: 'workspace-write',
+  enabled: true,
+};
+
+export interface AppState {
+  boot: 'booting' | 'need-token' | 'ready';
+  bootError: string | null;
+  hasToken: boolean;
+  daemonVersion: string | null;
+
+  nav: NavKey;
+  sessions: SessionSummary[];
+  activeSessionId: string | null;
+  view: SessionView | null;
+  stream: StreamBuffer | null;
+  connected: boolean;
+  sseError: string | null;
+
+  providers: ProviderView[];
+  skills: SkillSummary[];
+  mcpServers: McpServerConfig[];
+  cronTasks: CronTask[];
+  settings: Settings | null;
+
+  toasts: Toast[];
+  busy: boolean;
+
+  modelForm: ModelFormState | null;
+  mcpForm: McpFormState | null;
+  cronForm: CronFormState | null;
+  cronEditingId: string | null;
+
+  bootstrap: () => Promise<void>;
+  signIn: (token: string) => Promise<boolean>;
+  signOut: () => void;
+  pushToast: (kind: Toast['kind'], text: string) => void;
+  dismissToast: (id: number) => void;
+
+  navigate: (nav: NavKey) => void;
+  refreshSessions: () => Promise<void>;
+  createSession: (mode: 'chat' | 'build', workspacePath?: string) => Promise<void>;
+  openSession: (sessionId: string) => Promise<void>;
+  deleteSession: (sessionId: string) => Promise<void>;
+  submit: (content: string) => Promise<void>;
+  stop: () => Promise<void>;
+  respondApproval: (decision: 'allowed-once' | 'rejected', note?: string) => Promise<void>;
+  respondQuestion: (answer: string | string[]) => Promise<void>;
+  respondPlan: (decision: 'approve' | 'revise', feedback?: string) => Promise<void>;
+  switchModel: (providerId: string, modelId: string) => Promise<void>;
+  switchPermission: (preset: PermissionPreset) => Promise<void>;
+
+  loadModels: () => Promise<void>;
+  loadSkills: () => Promise<void>;
+  loadMcp: () => Promise<void>;
+  loadCron: () => Promise<void>;
+  loadSettings: () => Promise<void>;
+
+  setModelForm: (form: ModelFormState | null) => void;
+  saveModel: () => Promise<void>;
+  testModel: (providerId: string, modelId?: string) => Promise<void>;
+
+  setMcpForm: (form: McpFormState | null) => void;
+  saveMcp: () => Promise<void>;
+  reloadMcp: (name: string) => Promise<void>;
+
+  setCronForm: (form: CronFormState | null) => void;
+  setCronEditingId: (id: string | null) => void;
+  createCronTask: () => Promise<void>;
+  updateCronTask: (id: string, patch: Partial<CronTask>) => Promise<void>;
+  deleteCronTask: (id: string) => Promise<void>;
+  runCronTask: (id: string) => Promise<void>;
+
+  saveSettings: (patch: Partial<Settings>) => Promise<void>;
+}
+
+let toastSeq = 0;
+let sseAbort: (() => void) | null = null;
+let sseRetries = 0;
+let sseTimer: number | null = null;
+
+function errorText(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  return String(err);
+}
+
+function mergeToolSteps(messages: ToolStepView[], tools: ToolStepView[]): ToolStepView[] {
+  if (tools.length === 0) return messages;
+  const merged = [...messages];
+  for (const tool of tools) {
+    const index = merged.findIndex((item) => item.callId === tool.callId);
+    if (index === -1) {
+      merged.push(tool);
+    } else {
+      const existing = merged[index];
+      if (!existing) continue;
+      merged[index] = {
+        ...existing,
+        ...tool,
+        content: tool.content || existing.content,
+        args: Object.keys(tool.args).length ? tool.args : existing.args,
+      };
+    }
+  }
+  return merged;
+}
+
+export const useAppStore = create<AppState>((set, get) => {
+  const report = (err: unknown) => {
+    get().pushToast('error', errorText(err));
+  };
+
+  const applySessionState = (view: SessionView) => {
+    const stream = get().stream;
+    let messages = view.messages;
+    if (stream && stream.tools.length) {
+      const lastIndex = messages.length - 1;
+      const last = lastIndex >= 0 ? messages[lastIndex] : undefined;
+      if (last && last.role === 'assistant') {
+        messages = [...messages];
+        messages[lastIndex] = { ...last, toolSteps: mergeToolSteps(last.toolSteps, stream.tools) };
+        view = { ...view, messages };
+      }
+    }
+    const buffered = stream && stream.text.length > 0 ? stream.text : '';
+    const lastIndex = messages.length - 1;
+    const last = lastIndex >= 0 ? messages[lastIndex] : undefined;
+    const alreadyPersisted =
+      !!buffered && !!last && last.role === 'assistant' && last.content.includes(buffered);
+
+    set({
+      view,
+      stream: alreadyPersisted ? null : get().stream,
+      sessions: get().sessions.map((item) =>
+        item.sessionId === view.sessionId
+          ? {
+              ...item,
+              status: view.status,
+              title: view.title,
+              messageCount: view.messages.length,
+              hasPendingApproval: !!view.pendingApproval,
+              updatedAt: view.updatedAt,
+            }
+          : item,
+      ),
+    });
+  };
+
+  const handleEvent = (event: RuntimeStreamEvent) => {
+    const state = get();
+    if (event.type === 'runtime/session-state') {
+      applySessionState(event.view as SessionView);
+      return;
+    }
+    if (event.type === 'runtime/text-delta') {
+      const current = state.stream;
+      if (current && current.turnId !== event.turnId) {
+        set({ stream: { turnId: event.turnId, text: event.delta, reasoning: '', tools: [] } });
+        return;
+      }
+      set({
+        stream: current
+          ? { ...current, text: current.text + event.delta }
+          : { turnId: event.turnId, text: event.delta, reasoning: '', tools: [] },
+      });
+      return;
+    }
+    if (event.type === 'runtime/reasoning-delta') {
+      const current = state.stream;
+      if (current && current.turnId !== event.turnId) {
+        set({ stream: { turnId: event.turnId, text: '', reasoning: event.delta, tools: [] } });
+        return;
+      }
+      set({
+        stream: current
+          ? { ...current, reasoning: current.reasoning + event.delta }
+          : { turnId: event.turnId, text: '', reasoning: event.delta, tools: [] },
+      });
+      return;
+    }
+    if (event.type === 'runtime/tool-progress') {
+      const current = state.stream;
+      const tools = current ? [...current.tools] : [];
+      const index = tools.findIndex((item) => item.callId === event.callId);
+      const step: ToolStepView =
+        index >= 0
+          ? {
+              ...(tools[index] as ToolStepView),
+              status: event.phase === 'end' ? (event.isError ? 'error' : 'done') : 'running',
+              content:
+                event.phase === 'end' && event.detail
+                  ? event.detail
+                  : event.detail ?? (tools[index]?.content ?? ''),
+              durationMs: event.durationMs ?? tools[index]?.durationMs,
+              isError: event.isError ?? tools[index]?.isError ?? false,
+            }
+          : {
+              callId: event.callId,
+              name: event.name,
+              args: {},
+              status: event.phase === 'end' ? (event.isError ? 'error' : 'done') : 'running',
+              content: event.detail ?? '',
+              isError: event.isError ?? false,
+              durationMs: event.durationMs,
+            };
+      if (index >= 0) tools[index] = step;
+      else tools.push(step);
+      set({ stream: { turnId: event.turnId, text: current?.text ?? '', reasoning: current?.reasoning ?? '', tools } });
+    }
+  };
+
+  const connect = (sessionId: string) => {
+    if (sseAbort) sseAbort();
+    if (sseTimer !== null) {
+      window.clearTimeout(sseTimer);
+      sseTimer = null;
+    }
+    sseAbort = openSessionStream(sessionId, {
+      onEvent: handleEvent,
+      onOpen: () => {
+        sseRetries = 0;
+        set({ connected: true, sseError: null });
+      },
+      onError: (err) => {
+        set({ connected: false, sseError: errorText(err) });
+        if (sseRetries >= 5) {
+          set({
+            sseError: `事件流连接失败（已重试 ${sseRetries} 次）：${errorText(err)}`,
+          });
+          return;
+        }
+        const delay = Math.min(8000, 500 * 2 ** sseRetries);
+        sseRetries += 1;
+        sseTimer = window.setTimeout(() => {
+          if (get().activeSessionId === sessionId) connect(sessionId);
+        }, delay);
+      },
+    });
+  };
+
+  return {
+    boot: 'booting',
+    bootError: null,
+    hasToken: false,
+    daemonVersion: null,
+
+    nav: 'chat',
+    sessions: [],
+    activeSessionId: null,
+    view: null,
+    stream: null,
+    connected: false,
+    sseError: null,
+
+    providers: [],
+    skills: [],
+    mcpServers: [],
+    cronTasks: [],
+    settings: null,
+
+    toasts: [],
+    busy: false,
+
+    modelForm: null,
+    mcpForm: null,
+    cronForm: null,
+    cronEditingId: null,
+
+    async bootstrap() {
+      const hashToken = extractTokenFromHash(window.location.hash);
+      if (hashToken) {
+        writeToken(hashToken);
+        window.history.replaceState(
+          null,
+          '',
+          `${window.location.pathname}${window.location.search}`,
+        );
+      }
+      const token = readToken();
+      if (!token) {
+        set({ boot: 'need-token', hasToken: false });
+        return;
+      }
+      const ok = await get().signIn(token);
+      if (!ok) set({ boot: 'need-token', hasToken: false });
+    },
+
+    async signIn(token) {
+      writeToken(token);
+      try {
+        const health = await api.health();
+        set({ daemonVersion: health.version, hasToken: true, boot: 'ready', bootError: null });
+      } catch (err) {
+        clearToken();
+        set({
+          boot: 'need-token',
+          hasToken: false,
+          bootError: errorText(err),
+        });
+        return false;
+      }
+      await Promise.all([
+        get().refreshSessions(),
+        get().loadModels(),
+        get().loadSkills(),
+        get().loadMcp(),
+        get().loadCron(),
+        get().loadSettings(),
+      ]);
+      return true;
+    },
+
+    signOut() {
+      clearToken();
+      if (sseAbort) sseAbort();
+      sseAbort = null;
+      set({
+        boot: 'need-token',
+        hasToken: false,
+        view: null,
+        stream: null,
+        activeSessionId: null,
+        sessions: [],
+        connected: false,
+      });
+    },
+
+    pushToast(kind, text) {
+      toastSeq += 1;
+      const id = toastSeq;
+      set((state) => ({ toasts: [...state.toasts, { id, kind, text }] }));
+      window.setTimeout(() => {
+        get().dismissToast(id);
+      }, kind === 'error' ? 8000 : 3500);
+    },
+
+    dismissToast(id) {
+      set((state) => ({ toasts: state.toasts.filter((item) => item.id !== id) }));
+    },
+
+    navigate(nav) {
+      set({ nav });
+    },
+
+    async refreshSessions() {
+      try {
+        const sessions = await api.listSessions();
+        set({ sessions });
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async createSession(mode, workspacePath) {
+      set({ busy: true });
+      try {
+        const created = await api.createSession({
+          mode,
+          ...(workspacePath ? { workspacePath } : {}),
+        });
+        await get().refreshSessions();
+        set({
+          activeSessionId: created.sessionId,
+          view: created,
+          stream: null,
+          nav: 'chat',
+        });
+        connect(created.sessionId);
+      } catch (err) {
+        report(err);
+      } finally {
+        set({ busy: false });
+      }
+    },
+
+    async openSession(sessionId) {
+      if (sseAbort) sseAbort();
+      sseAbort = null;
+      set({ activeSessionId: sessionId, view: null, stream: null, connected: false });
+      try {
+        const view = await api.getSession(sessionId);
+        set({ view });
+        connect(sessionId);
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async deleteSession(sessionId) {
+      try {
+        await api.deleteSession(sessionId);
+        if (get().activeSessionId === sessionId) {
+          if (sseAbort) sseAbort();
+          sseAbort = null;
+          set({ activeSessionId: null, view: null, stream: null, connected: false });
+        }
+        await get().refreshSessions();
+        get().pushToast('success', '会话已删除');
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async submit(content) {
+      const sessionId = get().activeSessionId;
+      if (!sessionId) {
+        get().pushToast('error', '请先打开一个会话');
+        return;
+      }
+      try {
+        await api.submit(sessionId, content);
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async stop() {
+      const sessionId = get().activeSessionId;
+      if (!sessionId) return;
+      try {
+        await api.stop(sessionId);
+        get().pushToast('info', '已请求中止当前轮次');
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async respondApproval(decision, note) {
+      const view = get().view;
+      if (!view?.pendingApproval) return;
+      try {
+        await api.approve(view.sessionId, view.pendingApproval.approvalId, decision, note);
+        set({ view: { ...view, pendingApproval: null } });
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async respondQuestion(answer) {
+      const view = get().view;
+      if (!view?.pendingQuestion) return;
+      try {
+        await api.answerQuestion(view.sessionId, view.pendingQuestion.questionId, answer);
+        set({ view: { ...view, pendingQuestion: null } });
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async respondPlan(decision, feedback) {
+      const view = get().view;
+      if (!view) return;
+      try {
+        await api.planDecision(view.sessionId, decision, feedback);
+        set({
+          view: {
+            ...view,
+            plan: {
+              ...view.plan,
+              phase: decision === 'approve' ? 'active' : 'reviewing',
+              ...(feedback ? { feedback } : {}),
+            },
+          },
+        });
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async switchModel(providerId, modelId) {
+      await get().submit(`/model ${providerId}/${modelId}`);
+    },
+
+    async switchPermission(preset) {
+      await get().submit(`/permissions ${preset}`);
+    },
+
+    async loadModels() {
+      try {
+        const { providers } = await api.listModels();
+        set({ providers });
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async loadSkills() {
+      try {
+        set({ skills: await api.listSkills() });
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async loadMcp() {
+      try {
+        const { servers } = await api.listMcp();
+        set({ mcpServers: servers });
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async loadCron() {
+      try {
+        const { tasks } = await api.listCron();
+        set({ cronTasks: tasks });
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async loadSettings() {
+      try {
+        set({ settings: await api.getSettings() });
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    setModelForm(form) {
+      set({ modelForm: form });
+    },
+
+    async saveModel() {
+      const form = get().modelForm;
+      if (!form) return;
+      if (!form.id.trim() || !form.name.trim() || !form.baseUrl.trim()) {
+        get().pushToast('error', 'ID、名称与 Base URL 均为必填');
+        return;
+      }
+      try {
+        await api.upsertModel({
+          id: form.id.trim(),
+          name: form.name.trim(),
+          protocol: form.protocol,
+          baseUrl: form.baseUrl.trim(),
+          ...(form.apiKey.trim() ? { apiKey: form.apiKey.trim() } : {}),
+          models: form.models
+            .split(/[\n,]+/)
+            .map((item) => item.trim())
+            .filter(Boolean)
+            .map((id) => ({ id })),
+        });
+        set({ modelForm: null });
+        await get().loadModels();
+        get().pushToast('success', '模型配置已保存');
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async testModel(providerId, modelId) {
+      try {
+        const res = await api.testModel({
+          providerId,
+          ...(modelId ? { modelId } : {}),
+        });
+        const message =
+          (res && typeof res === 'object' ? res.message ?? res.error : undefined) ??
+          (res && typeof res === 'object' && res.ok === false ? '连接失败' : '连接正常');
+        get().pushToast(res && typeof res === 'object' && res.ok === false ? 'error' : 'success', message);
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    setMcpForm(form) {
+      set({ mcpForm: form });
+    },
+
+    async saveMcp() {
+      const form = get().mcpForm;
+      if (!form) return;
+      if (!form.name.trim()) {
+        get().pushToast('error', 'MCP 服务器名称为必填');
+        return;
+      }
+      const payload = {
+        name: form.name.trim(),
+        transport: form.transport,
+        ...(form.transport === 'stdio'
+          ? {
+              command: form.command.trim(),
+              args: form.args.split(/\s+/).filter(Boolean),
+              env: parseKeyValueLines(form.env),
+            }
+          : { url: form.url.trim(), headers: parseKeyValueLines(form.env) }),
+        enabled: true,
+      };
+      try {
+        await api.upsertMcp(payload);
+        set({ mcpForm: null });
+        await get().loadMcp();
+        get().pushToast('success', 'MCP 配置已保存');
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async reloadMcp(name) {
+      try {
+        await api.reloadMcp(name);
+        await get().loadMcp();
+        get().pushToast('success', `${name} 已重载`);
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    setCronForm(form) {
+      set({ cronForm: form });
+    },
+
+    setCronEditingId(id) {
+      set({ cronEditingId: id });
+    },
+
+    async createCronTask() {
+      const form = get().cronForm;
+      if (!form) return;
+      if (!form.name.trim() || !form.cronExpr.trim() || !form.prompt.trim()) {
+        get().pushToast('error', '名称、Cron 表达式与提示词均为必填');
+        return;
+      }
+      try {
+        await api.createCron({
+          name: form.name.trim(),
+          cronExpr: form.cronExpr.trim(),
+          prompt: form.prompt.trim(),
+          workspacePath: form.workspacePath.trim() || null,
+          permissionPreset: form.permissionPreset,
+          enabled: form.enabled,
+        });
+        set({ cronForm: null });
+        await get().loadCron();
+        get().pushToast('success', '定时任务已创建');
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async updateCronTask(id, patch) {
+      try {
+        await api.updateCron(id, patch);
+        await get().loadCron();
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async deleteCronTask(id) {
+      try {
+        await api.deleteCron(id);
+        await get().loadCron();
+        get().pushToast('success', '定时任务已删除');
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async runCronTask(id) {
+      try {
+        await api.runCron(id);
+        await get().loadCron();
+        get().pushToast('success', '已触发立即运行');
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async saveSettings(patch) {
+      try {
+        const next = await api.updateSettings(patch);
+        set({ settings: next });
+        get().pushToast('success', '设置已保存');
+      } catch (err) {
+        report(err);
+      }
+    },
+  };
+});
+
+export { emptyModelForm, emptyMcpForm, emptyCronForm };
+
+export function parseKeyValueLines(text: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const index = trimmed.indexOf('=');
+    if (index <= 0) continue;
+    result[trimmed.slice(0, index).trim()] = trimmed.slice(index + 1).trim();
+  }
+  return result;
+}

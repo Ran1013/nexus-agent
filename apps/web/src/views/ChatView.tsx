@@ -1,0 +1,94 @@
+import { useEffect, useRef } from 'react';
+import { MessageCircle, PlugZap } from 'lucide-react';
+import { useAppStore } from '../store/appStore';
+import { ApprovalCard } from '../components/ApprovalCard';
+import { Composer } from '../components/Composer';
+import { EnvironmentBar } from '../components/EnvironmentBar';
+import { GoalBanner } from '../components/GoalBanner';
+import { MessageItem } from '../components/MessageItem';
+import { PlanCard } from '../components/PlanCard';
+import { QuestionCard } from '../components/QuestionCard';
+import { EmptyState } from '../components/ui';
+
+export function ChatView() {
+  const view = useAppStore((s) => s.view);
+  const stream = useAppStore((s) => s.stream);
+  const sseError = useAppStore((s) => s.sseError);
+  const bottomRef = useRef<HTMLDivElement>(null);
+
+  const lastText = stream?.text ?? '';
+  const lastReasoning = stream?.reasoning ?? '';
+  const toolCount = stream?.tools.length ?? 0;
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [view?.messages.length, lastText, lastReasoning, toolCount]);
+
+  if (!view) {
+    return (
+      <div className="flex flex-1 items-center justify-center p-6">
+        <EmptyState
+          icon={<MessageCircle size={22} />}
+          title="还没有打开会话"
+          description="在左侧新建一个普通对话，或绑定本地目录创建一个 Build 会话。"
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <EnvironmentBar />
+      <GoalBanner />
+
+      <div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
+        {view.messages.length === 0 ? (
+          <div className="flex h-full items-center justify-center p-6">
+            <EmptyState
+              icon={<MessageCircle size={22} />}
+              title="对话还是空的"
+              description="在下方输入你的需求，或使用 / 唤起斜杠命令与技能。"
+            />
+          </div>
+        ) : (
+          <div className="flex flex-col divide-y" style={{ borderColor: 'var(--app-border)' }}>
+            {view.messages.map((message) => (
+              <MessageItem key={message.id} message={message} />
+            ))}
+          </div>
+        )}
+
+        {stream && (stream.text || stream.reasoning || stream.tools.length > 0) ? (
+          <MessageItem
+            message={{
+              id: 'streaming-assistant',
+              role: 'assistant',
+              content: stream.text,
+              reasoning: stream.reasoning,
+              toolSteps: stream.tools,
+              timestamp: new Date().toISOString(),
+            }}
+          />
+        ) : null}
+
+        <ApprovalCard />
+        <PlanCard />
+        <QuestionCard />
+
+        {sseError ? (
+          <div
+            className="mx-4 my-2 flex items-center gap-2 rounded-lg border px-3 py-2 text-xs"
+            style={{ borderColor: 'var(--app-warn)', color: 'var(--app-warn)' }}
+          >
+            <PlugZap size={13} />
+            {sseError}
+          </div>
+        ) : null}
+
+        <div ref={bottomRef} />
+      </div>
+
+      <Composer />
+    </div>
+  );
+}

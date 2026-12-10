@@ -1,0 +1,6 @@
+packages:
+  - "packages/*"
+  - "apps/*"
+# 受限沙箱下 pnpm 无法创建内容寻址存储锁（ERR_PNPM_STORE_DIR_OPEN_OPERATION_LOCK），
+# 依赖安装走 `pnpm install:fallback`（npm 实现），因此关闭运行前的依赖自检。
+verifyDepsBeforeRun: false

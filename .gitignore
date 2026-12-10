@@ -1,0 +1,11 @@
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+.DS_Store
+.env
+.env.*
+apps/web/dist/
+.npm-cache/
+.pnpm-store/
+pnpm-lock.yaml.stale
