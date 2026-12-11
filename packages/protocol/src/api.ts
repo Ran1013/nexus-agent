@@ -7,6 +7,8 @@ import {
 } from './permissions.js';
 import { CronTaskSchema, ProviderViewSchema, SettingsSchema } from './config.js';
 import { AttachmentRefSchema, MessageOriginSchema } from './attachments.js';
+import { CheckpointSummarySchema } from './checkpoints.js';
+import { SessionEnvironmentSchema } from './ssh.js';
 
 /* ---------------------------- 会话视图 ---------------------------- */
 
@@ -43,6 +45,8 @@ export const MessageViewSchema = z.object({
   attachments: z.array(AttachmentRefSchema).default([]),
   /** V3：消息来源通道。 */
   origin: MessageOriginSchema.optional(),
+  /** V4：触发了检查点的轮次可在消息气泡旁直接展示「回滚到此轮前」。 */
+  checkpointId: z.string().optional(),
   timestamp: z.string(),
 });
 export type MessageView = z.infer<typeof MessageViewSchema>;
@@ -73,6 +77,10 @@ export const SessionViewSchema = z.object({
   pendingApproval: ApprovalRequestSchema.nullable().default(null),
   pendingQuestion: QuestionViewSchema.nullable().default(null),
   parentSessionId: z.string().nullable().default(null),
+  /** V4：会话绑定的执行环境。 */
+  environment: SessionEnvironmentSchema.default({ kind: 'local' }),
+  /** V4：本会话的全部检查点（按时间倒序）。 */
+  checkpoints: z.array(CheckpointSummarySchema).default([]),
 });
 export type SessionView = z.infer<typeof SessionViewSchema>;
 
@@ -87,6 +95,8 @@ export const SessionSummarySchema = z.object({
   messageCount: z.number().int().default(0),
   hasPendingApproval: z.boolean().default(false),
   parentSessionId: z.string().nullable().default(null),
+  /** V4：会话绑定的执行环境。 */
+  environment: SessionEnvironmentSchema.default({ kind: 'local' }),
 });
 export type SessionSummary = z.infer<typeof SessionSummarySchema>;
 
@@ -96,6 +106,8 @@ export const CreateSessionRequestSchema = z.object({
   mode: z.enum(['chat', 'build']).default('chat'),
   workspacePath: z.string().optional(),
   title: z.string().optional(),
+  /** V4：可选的执行环境绑定（本地 / 远程 SSH 主机档案）。 */
+  environment: SessionEnvironmentSchema.optional(),
 });
 export type CreateSessionRequest = z.infer<typeof CreateSessionRequestSchema>;
 

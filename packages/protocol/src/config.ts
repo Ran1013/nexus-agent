@@ -72,6 +72,14 @@ export const SettingsSchema = z.object({
   /** 复盘辅助模型（留空表示跟随当前会话模型）。 */
   auxiliaryProviderId: z.string().nullable().default(null),
   auxiliaryModelId: z.string().nullable().default(null),
+  /** V4：零侵入工作区快照（检查点）总开关。 */
+  checkpointsEnabled: z.boolean().default(true),
+  /** V4：单个项目保留的最大检查点数。 */
+  checkpointMaxPerProject: z.number().int().positive().default(20),
+  /** V4：单文件快照大小上限（MB），超过则不纳入快照。 */
+  checkpointMaxFileSizeMb: z.number().int().positive().default(10),
+  /** V4：影子快照库总容量上限（MB），超出自动淘汰最旧快照。 */
+  checkpointMaxTotalSizeMb: z.number().int().positive().default(500),
 });
 export type Settings = z.infer<typeof SettingsSchema>;
 

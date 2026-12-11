@@ -48,6 +48,12 @@ export interface NexusPaths {
   channelsDataDir: string;
   /** V3：飞书会话绑定表。 */
   feishuBindingsFile: string;
+  /** V4：SSH 主机档案（pastedKey 私钥以 nx1: 密文存储）。 */
+  sshFile: string;
+  /** V4：粘贴私钥物化目录（目录 0700，文件 <profileId>.pem 0600）。 */
+  sshKeysDir: string;
+  /** V4：零侵入影子快照库（纳入 PathFence 受保护绝对禁区）。 */
+  checkpointsDir: string;
 }
 
 export function nexusPaths(stateRoot: string): NexusPaths {
@@ -79,6 +85,9 @@ export function nexusPaths(stateRoot: string): NexusPaths {
     attachmentsDir: path.join(stateRoot, 'attachments'),
     channelsDataDir: path.join(stateRoot, 'channels'),
     feishuBindingsFile: path.join(stateRoot, 'channels', 'feishu-bindings.json'),
+    sshFile: path.join(stateRoot, 'config', 'ssh.json'),
+    sshKeysDir: path.join(stateRoot, 'secrets', 'ssh-keys'),
+    checkpointsDir: path.join(stateRoot, 'checkpoints'),
   };
 }
 

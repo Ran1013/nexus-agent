@@ -6,3 +6,5 @@ export * from './memory.js';
 export * from './attachments.js';
 export * from './web.js';
 export * from './channels.js';
+export * from './checkpoints.js';
+export * from './ssh.js';

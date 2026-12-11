@@ -7,6 +7,7 @@ import {
   PlanPhaseSchema,
 } from './permissions.js';
 import { AttachmentRefSchema, MessageOriginSchema } from './attachments.js';
+import { SessionEnvironmentSchema } from './ssh.js';
 
 /** 日志行的公共字段。 */
 const eventBase = {
@@ -48,6 +49,8 @@ export const SessionCreatedEventSchema = z.object({
   workspacePath: z.string(),
   title: z.string().optional(),
   parentSessionId: z.string().optional(),
+  /** V4：会话绑定的执行环境（历史会话缺省为本地）。 */
+  environment: SessionEnvironmentSchema.default({ kind: 'local' }),
 });
 
 export const PermissionChangeEventSchema = z.object({
@@ -226,6 +229,26 @@ export const SubagentCompletedEventSchema = z.object({
   diffStat: z.string().optional(),
 });
 
+export const CheckpointCreatedEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('checkpoint/created'),
+  checkpointId: z.string(),
+  turnId: z.string(),
+  triggerTool: z.string(),
+  reason: z.string(),
+  scope: z.enum(['workspace', 'touched-files', 'pre-rollback']),
+  fileCount: z.number().int(),
+});
+
+export const CheckpointRestoredEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('checkpoint/restored'),
+  checkpointId: z.string(),
+  backupCheckpointId: z.string(),
+  restoredPaths: z.array(z.string()),
+  deletedPaths: z.array(z.string()),
+});
+
 export const SessionEventSchema = z.discriminatedUnion('type', [
   SessionCreatedEventSchema,
   PermissionChangeEventSchema,
@@ -247,6 +270,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   GoalRoundEventSchema,
   SubagentSpawnedEventSchema,
   SubagentCompletedEventSchema,
+  CheckpointCreatedEventSchema,
+  CheckpointRestoredEventSchema,
 ]);
 export type SessionEvent = z.infer<typeof SessionEventSchema>;
 export type SessionEventType = SessionEvent['type'];

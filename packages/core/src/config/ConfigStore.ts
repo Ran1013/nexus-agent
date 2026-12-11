@@ -9,17 +9,27 @@ import {
   SettingsSchema,
   FeishuChannelConfigSchema,
   WebToolsConfigSchema,
+  SshProfileSchema,
+  SshProfileViewSchema,
   type CronTask,
   type FeishuChannelConfig,
   type McpConfigFile,
   type ModelsConfigFile,
   type ProviderConfig,
   type Settings,
+  type SshProfile,
+  type SshProfileView,
   type WebToolsConfig,
 } from '@nexus/protocol';
 import { z } from 'zod';
 import { nexusPaths, type NexusPaths } from '../paths.js';
 import { SecretSealer, isEncryptedSecret } from '../security/SecretSealer.js';
+import { validateSshTarget } from '../env/ssh/validateSshTarget.js';
+
+/** SSH 档案配置文件结构。 */
+const SshProfilesFileSchema = z.object({
+  profiles: z.array(SshProfileSchema).default([]),
+});
 
 function readJsonIfExists(file: string): unknown {
   if (!fs.existsSync(file)) return undefined;
@@ -261,6 +271,154 @@ export class ConfigStore {
     this.writeCronTasks(next);
     return next.length !== tasks.length;
   }
+
+  /* ------------------------------ ssh --------------------------------- */
+
+  /** 读取全部 SSH 主机档案（privateKey 已解密，供内核内部使用）。 */
+  readSshProfiles(): SshProfile[] {
+    const raw = readJsonIfExists(this.paths.sshFile);
+    const parsed = SshProfilesFileSchema.parse(raw ?? { profiles: [] });
+    return parsed.profiles.map((profile) => ({
+      ...profile,
+      privateKey: profile.privateKey ? this.sealer.decrypt(profile.privateKey) : undefined,
+    }));
+  }
+
+  /** 读取全部 SSH 主机档案的脱敏视图（绝不包含明文私钥）。 */
+  readSshProfileViews(): SshProfileView[] {
+    return this.readSshProfiles().map((profile) => toSshProfileView(profile));
+  }
+
+  /** 按 id 读取单个 SSH 主机档案（privateKey 已解密）。 */
+  readSshProfile(id: string): SshProfile | undefined {
+    return this.readSshProfiles().find((p) => p.id === id);
+  }
+
+  /**
+   * 创建或更新一个 SSH 主机档案。
+   *
+   * - `validateSshTarget` 强制防注入校验（`-` 开头 / 空白 / 控制字符 / 单冒号密码串）；
+   * - 私钥强制以 `nx1:` 密文落盘；
+   * - `pastedKey` 模式会把解密后的 PEM 物化为 `<stateRoot>/secrets/ssh-keys/<id>.pem`（0600）；
+   * - 前端回传掩码或空私钥时保留磁盘上的真实私钥。
+   */
+  upsertSshProfile(input: SshProfile): SshProfileView {
+    const parsed = SshProfileSchema.parse(input);
+    validateSshTarget({
+      host: parsed.host,
+      username: parsed.username,
+      port: parsed.port,
+    });
+
+    const profiles = this.readSshProfiles();
+    const existing = profiles.find((p) => p.id === parsed.id);
+    let privateKey = parsed.privateKey;
+    if (
+      existing?.privateKey &&
+      (privateKey === undefined ||
+        privateKey === '' ||
+        privateKey === '***' ||
+        privateKey === SecretSealer.mask(existing.privateKey))
+    ) {
+      privateKey = existing.privateKey;
+    }
+
+    const stored: SshProfile = {
+      ...parsed,
+      privateKey: privateKey ? this.sealer.encrypt(privateKey) : undefined,
+    };
+
+    const next = profiles.filter((p) => p.id !== parsed.id);
+    next.push({ ...parsed, privateKey });
+    writeJsonAtomic(this.paths.sshFile, {
+      profiles: next.map((p) => ({
+        ...p,
+        privateKey: p.privateKey ? this.sealer.encrypt(p.privateKey) : undefined,
+      })),
+    });
+
+    // 物化 / 清理粘贴私钥文件
+    this.materializePastedKey(stored.id, parsed.authMode, privateKey);
+    return toSshProfileView({ ...parsed, privateKey });
+  }
+
+  /** 删除 SSH 主机档案，并同步清理物化的 .pem 文件。 */
+  removeSshProfile(id: string): boolean {
+    const profiles = this.readSshProfiles();
+    const next = profiles.filter((p) => p.id !== id);
+    if (next.length === profiles.length) {
+      // 档案不存在时也要确保残留 .pem 被清掉
+      this.removeMaterializedKey(id);
+      return false;
+    }
+    writeJsonAtomic(this.paths.sshFile, {
+      profiles: next.map((p) => ({
+        ...p,
+        privateKey: p.privateKey ? this.sealer.encrypt(p.privateKey) : undefined,
+      })),
+    });
+    this.removeMaterializedKey(id);
+    return true;
+  }
+
+  /** 粘贴私钥物化文件路径（目录 0700、文件 0600）。 */
+  materializedKeyPath(profileId: string): string {
+    return path.join(this.paths.sshKeysDir, `${profileId}.pem`);
+  }
+
+  /** 把解密后的 PEM 私钥写入 0600 文件；非 pastedKey 模式则清理旧文件。 */
+  private materializePastedKey(
+    profileId: string,
+    authMode: SshProfile['authMode'],
+    privateKey: string | undefined,
+  ): void {
+    if (authMode !== 'pastedKey' || !privateKey) {
+      this.removeMaterializedKey(profileId);
+      return;
+    }
+    fs.mkdirSync(this.paths.sshKeysDir, { recursive: true, mode: 0o700 });
+    const target = this.materializedKeyPath(profileId);
+    const content = privateKey.endsWith('\n') ? privateKey : `${privateKey}\n`;
+    fs.writeFileSync(target, content, { mode: 0o600 });
+    // 目录与文件权限必须严格收紧（umask 之外再兜一次）
+    try {
+      fs.chmodSync(this.paths.sshKeysDir, 0o700);
+    } catch {
+      /* 目录权限收紧失败不阻塞主流程 */
+    }
+    try {
+      fs.chmodSync(target, 0o600);
+    } catch {
+      /* 文件权限收紧失败不阻塞主流程 */
+    }
+  }
+
+  /** 删除物化的 .pem 私钥文件。 */
+  private removeMaterializedKey(profileId: string): void {
+    const target = this.materializedKeyPath(profileId);
+    try {
+      if (fs.existsSync(target)) fs.rmSync(target, { force: true });
+    } catch {
+      /* 清理失败不阻塞主流程 */
+    }
+  }
+}
+
+/** SSH 档案脱敏视图：绝不暴露明文私钥。 */
+export function toSshProfileView(profile: SshProfile): SshProfileView {
+  return {
+    id: profile.id,
+    name: profile.name,
+    host: profile.host,
+    port: profile.port,
+    username: profile.username,
+    authMode: profile.authMode,
+    keyFilePath: profile.keyFilePath,
+    defaultWorkspacePath: profile.defaultWorkspacePath,
+    connectTimeoutSec: profile.connectTimeoutSec,
+    hasPrivateKey: Boolean(profile.privateKey),
+    maskedPrivateKey: SecretSealer.mask(profile.privateKey),
+  };
 }
 
 export function createConfigStore(stateRoot: string): ConfigStore {
