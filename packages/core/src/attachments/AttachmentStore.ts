@@ -77,6 +77,7 @@ export class AttachmentStore {
     const ref: AttachmentRef = {
       id,
       name: input.name?.trim() || fileName,
+      kind: 'image',
       mime,
       size: raw.length,
       sha256,
@@ -131,8 +132,11 @@ export class AttachmentStore {
   /** 读取附件并编码为 Base64（送入模型的载荷）。 */
   async readBase64(id: string): Promise<{ mime: ImageMime; base64: string }> {
     const ref = await this.get(id);
+    if (ref.kind !== 'image') {
+      throw new ValidationError(`附件不是图片：${id}`);
+    }
     const buffer = await this.readBytes(id);
-    return { mime: ref.mime, base64: buffer.toString('base64') };
+    return { mime: ref.mime as ImageMime, base64: buffer.toString('base64') };
   }
 
   /** 批量读取：保持顺序，跳过已失效的附件。 */

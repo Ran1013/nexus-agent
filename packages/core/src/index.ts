@@ -52,6 +52,7 @@ export * from './plugins/builtin/memoryPlugin.js';
 export * from './plugins/builtin/distillPlugin.js';
 export * from './attachments/imageSniff.js';
 export * from './attachments/AttachmentStore.js';
+export * from './attachments/ZipReader.js';
 export * from './network/PublicHttpClient.js';
 export * from './network/htmlToMarkdown.js';
 export * from './network/WebSearchService.js';
