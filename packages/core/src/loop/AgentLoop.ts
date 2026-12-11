@@ -345,7 +345,16 @@ export class AgentLoop {
               toolCalls.push({ id: chunk.id, name: chunk.name, args: chunk.args });
               sawToolUse = true;
             } else if (chunk.type === 'usage') {
-              usage = chunk.usage;
+              // V5：Anthropic 等协议一次响应会发多段 usage（message_start 带输入与缓存，
+              // message_delta 只带输出），整对象覆盖会把输入 / 缓存 Token 冲成 undefined，
+              // 这里按字段做非 undefined 增量合并。
+              usage = {
+                inputTokens: chunk.usage.inputTokens ?? usage?.inputTokens,
+                outputTokens: chunk.usage.outputTokens ?? usage?.outputTokens,
+                totalTokens: chunk.usage.totalTokens ?? usage?.totalTokens,
+                cacheReadTokens: chunk.usage.cacheReadTokens ?? usage?.cacheReadTokens,
+                cacheWriteTokens: chunk.usage.cacheWriteTokens ?? usage?.cacheWriteTokens,
+              };
             }
           }
           if (usage) {

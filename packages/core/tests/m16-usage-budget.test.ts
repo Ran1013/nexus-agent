@@ -484,4 +484,69 @@ describe('V5 M2：Token/费用账本与分级预算熔断', () => {
     expect(summary.totalCalls).toBeGreaterThanOrEqual(1);
     expect(summary.byRole.length).toBeGreaterThanOrEqual(1);
   });
+
+  it('用量：多段 usage（Anthropic message_start + message_delta）合并后输入与缓存 Token 不被输出段冲掉', async () => {
+    // 模拟 Anthropic 协议：message_start 带输入 / 缓存，message_delta 只带输出
+    const { host, workspace } = await makeHost({
+      script: [
+        [
+          { type: 'text', text: '分段用量回复' },
+          { type: 'usage', usage: { inputTokens: 1000, cacheReadTokens: 500 } },
+          { type: 'usage', usage: { outputTokens: 200 } },
+          { type: 'done', stopReason: 'stop' },
+        ],
+      ],
+    });
+    const session = await host.createSession({ mode: 'build', workspacePath: workspace });
+    await host.runTurn(session.id, '你好', 'user');
+
+    const records = await host.usageLedger.listSessionRecords(session.id);
+    expect(records.length).toBe(1);
+    const record = records[0]!;
+    expect(record.inputTokens).toBe(1000);
+    expect(record.cacheReadTokens).toBe(500);
+    expect(record.outputTokens).toBe(200);
+    expect(record.totalTokens).toBe(1700);
+    // 费用必须精确包含输入 + 缓存命中 + 输出三部分（gpt-4o：2.5 / 10 / 缓存 1.25 每百万）
+    expect(record.estimatedCostUsd).toBeCloseTo(
+      (1000 * 2.5 + 500 * 1.25 + 200 * 10) / 1_000_000,
+      6,
+    );
+
+    const messages = session.events.filter((e) => e.type === 'assistant/message');
+    const usage = messages[messages.length - 1]?.usage;
+    expect(usage?.inputTokens).toBe(1000);
+    expect(usage?.cacheReadTokens).toBe(500);
+    expect(usage?.outputTokens).toBe(200);
+    expect(usage?.estimatedCostUsd).toBeCloseTo(
+      (1000 * 2.5 + 500 * 1.25 + 200 * 10) / 1_000_000,
+      6,
+    );
+  });
+
+  it('预算：守护进程重启后恢复的会话仍能拿到用量快照与临时加额', async () => {
+    const { host, workspace } = await makeHost();
+    const session = await host.createSession({ mode: 'build', workspacePath: workspace });
+    await host.runTurn(session.id, '第一轮', 'user');
+
+    const command = host.commands.get('budget')!;
+    await command.execute({ session, host, args: '+$0.5' });
+    expect(session.view().usageSummary?.totalTokens).toBe(1200);
+
+    // 模拟守护进程重启：同一 stateRoot 重新创建 Host，从磁盘恢复会话
+    const host2 = await HarnessHost.create({
+      stateRoot: host.stateRoot,
+      workspaceRoot: workspace,
+    });
+    const restored = host2.getSession(session.id);
+    expect(restored).toBeDefined();
+
+    await host2.refreshSessionUsage(restored!);
+    const summary = restored!.view().usageSummary;
+    expect(summary).toBeDefined();
+    expect(summary!.inputTokens).toBe(1000);
+    expect(summary!.outputTokens).toBe(200);
+    expect(summary!.totalTokens).toBe(1200);
+    expect(summary!.extraCostUsd).toBeCloseTo(0.5, 6);
+  });
 });

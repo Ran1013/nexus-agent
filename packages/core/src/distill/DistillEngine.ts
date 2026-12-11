@@ -140,11 +140,12 @@ export class DistillEngine {
       for await (const chunk of stream) {
         if (chunk.type === 'text') text += chunk.text;
         if (chunk.type === 'usage') {
-          usage.inputTokens = chunk.usage.inputTokens;
-          usage.outputTokens = chunk.usage.outputTokens;
-          usage.totalTokens = chunk.usage.totalTokens;
-          usage.cacheReadTokens = chunk.usage.cacheReadTokens;
-          usage.cacheWriteTokens = chunk.usage.cacheWriteTokens;
+          // V5：多段 usage 按字段做非 undefined 合并，避免后一段把输入 / 缓存 Token 冲掉。
+          usage.inputTokens = chunk.usage.inputTokens ?? usage.inputTokens;
+          usage.outputTokens = chunk.usage.outputTokens ?? usage.outputTokens;
+          usage.totalTokens = chunk.usage.totalTokens ?? usage.totalTokens;
+          usage.cacheReadTokens = chunk.usage.cacheReadTokens ?? usage.cacheReadTokens;
+          usage.cacheWriteTokens = chunk.usage.cacheWriteTokens ?? usage.cacheWriteTokens;
         }
       }
       return { text, usage };

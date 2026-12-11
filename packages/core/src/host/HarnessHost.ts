@@ -453,6 +453,9 @@ export class HarnessHost implements HostFacade {
       const session = this.buildSessionFromEvents(entry.name, log, events, workspaceRoot);
       this.runtimes.set(session.id, this.createRuntime(session));
       this.restoreGoalState(session);
+      // V5：重启后立刻按磁盘账本 + budget/extended 事件重算预算快照，
+      // 否则恢复出来的会话拿不到任何用量（Web 顶部预算状态条空白）。
+      await this.refreshSessionUsage(session);
     }
   }
 
@@ -496,6 +499,9 @@ export class HarnessHost implements HostFacade {
     if (view.plan.phase === 'active' || view.plan.phase === 'reviewing') {
       session.planMode = 'plan';
     }
+    // V5：从磁盘恢复的会话同样要挂上预算快照提供者，
+    // 否则重启后 session.view().usageSummary 永远是 undefined（预算状态条失效）。
+    session.usageSnapshotProvider = () => this.usageSnapshots.get(id);
     return session;
   }
 
