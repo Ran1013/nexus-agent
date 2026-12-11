@@ -4,6 +4,7 @@ import { useAppStore } from '../store/appStore';
 import { ApprovalCard } from '../components/ApprovalCard';
 import { Composer } from '../components/Composer';
 import { EnvironmentBar } from '../components/EnvironmentBar';
+import { BudgetStatusBar } from '../components/BudgetStatusBar';
 import { GoalBanner } from '../components/GoalBanner';
 import { MessageItem } from '../components/MessageItem';
 import { PlanCard } from '../components/PlanCard';
@@ -61,6 +62,7 @@ export function ChatView() {
     <div className="flex min-h-0 flex-1">
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <EnvironmentBar />
+      <BudgetStatusBar />
       <GoalBanner />
 
       <div className="scroll-thin min-h-0 flex-1 overflow-y-auto">

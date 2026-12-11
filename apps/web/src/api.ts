@@ -17,6 +17,7 @@ import type {
   ProviderUpsertRequest,
   RuntimeStreamEvent,
   SessionEnvironment,
+  SessionBudgetSnapshot,
   SessionSearchHit,
   SessionSummary,
   SessionView,
@@ -24,6 +25,7 @@ import type {
   SkillSummary,
   SshProfileView,
   TestModelRequest,
+  UsageSummaryResponse,
   WebToolsConfigView,
 } from '@nexus/protocol';
 
@@ -292,6 +294,41 @@ export const api = {
     request<CheckpointStoreStatus>('/api/checkpoints/prune', { method: 'POST', body: JSON.stringify({}) }),
   clearCheckpoints: () =>
     request<CheckpointStoreStatus>('/api/checkpoints/clear', { method: 'POST', body: JSON.stringify({}) }),
+
+  /* --------------------------- V5 用量与预算 --------------------------- */
+
+  /** 用量汇总（近 N 天）。 */
+  usageSummary: (days = 7) =>
+    request<UsageSummaryResponse>(`/api/usage/summary?days=${Math.max(1, Math.min(365, Math.trunc(days)))}`),
+
+  /** 会话用量与预算快照。 */
+  sessionUsage: (sessionId: string) =>
+    request<{
+      budget: SessionBudgetSnapshot;
+      records: {
+        timestamp: string;
+        role: string;
+        source: string;
+        providerId: string;
+        modelId: string;
+        fallbackFrom?: string;
+        inputTokens: number;
+        outputTokens: number;
+        cacheReadTokens: number;
+        totalTokens: number;
+        estimatedCostUsd: number | null;
+      }[];
+    }>(`/api/sessions/${encodeURIComponent(sessionId)}/usage`),
+
+  /** 为当前会话临时追加预算额度。 */
+  extendBudget: (
+    sessionId: string,
+    body: { extraCostUsd?: number; extraTokens?: number; note?: string },
+  ) =>
+    request<{ ok: boolean; budget: SessionBudgetSnapshot; view: SessionView }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/budget/extend`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
 
   /* --------------------------- V4 远程 SSH 主机 --------------------------- */
 

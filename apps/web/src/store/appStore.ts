@@ -167,6 +167,8 @@ export interface AppState {
   switchPermission: (preset: PermissionPreset) => Promise<void>;
 
   loadModels: () => Promise<void>;
+  /** V5：保存某个 Provider 的模型单价（USD / 100 万 Token）。 */
+  saveProviderPrices: (provider: ProviderView) => Promise<void>;
   loadSkills: () => Promise<void>;
   loadMcp: () => Promise<void>;
   loadCron: () => Promise<void>;
@@ -630,6 +632,34 @@ export const useAppStore = create<AppState>((set, get) => {
 
     async switchPermission(preset) {
       await get().submit(`/permissions ${preset}`);
+    },
+
+    async saveProviderPrices(provider) {
+      try {
+        await api.upsertModel({
+          id: provider.id,
+          name: provider.name,
+          protocol: provider.protocol,
+          baseUrl: provider.baseUrl,
+          models: provider.models.map((model) => ({
+            id: model.id,
+            name: model.name,
+            contextWindow: model.contextWindow,
+            maxOutputTokens: model.maxOutputTokens,
+            supportsTools: model.supportsTools,
+            supportsReasoning: model.supportsReasoning,
+            supportsVision: model.supportsVision,
+            inputPricePer1M: model.inputPricePer1M,
+            outputPricePer1M: model.outputPricePer1M,
+            cacheReadPricePer1M: model.cacheReadPricePer1M,
+            cacheWritePricePer1M: model.cacheWritePricePer1M,
+          })),
+        });
+        await get().loadModels();
+        get().pushToast('success', '模型单价已保存');
+      } catch (err) {
+        report(err);
+      }
     },
 
     async loadModels() {

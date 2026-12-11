@@ -7,6 +7,8 @@ import { WebToolsPanel } from './WebToolsPanel';
 import { FeishuChannelPanel } from './FeishuChannelPanel';
 import { SshProfilesPanel } from '../components/SshProfilesPanel';
 import { CheckpointSettingsCard } from '../components/CheckpointSettingsCard';
+import { ModelRoutingPanel } from '../components/ModelRoutingPanel';
+import { UsageDashboardPanel } from '../components/UsageDashboardPanel';
 
 const PRESETS: Array<{ value: PermissionPreset; label: string }> = [
   { value: 'read-only', label: '只读' },
@@ -222,6 +224,10 @@ export function SettingsView() {
         </Panel>
 
         <SshProfilesPanel />
+
+        <ModelRoutingPanel />
+
+        <UsageDashboardPanel />
 
         <CheckpointSettingsCard />
 

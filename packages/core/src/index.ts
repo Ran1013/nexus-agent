@@ -73,3 +73,8 @@ export * from './env/ssh/LoopbackSshTransport.js';
 export * from './env/ssh/SshExecutionEnvironment.js';
 export * from './env/ssh/validateSshTarget.js';
 export * from './plugins/builtin/sshEnvironmentPlugin.js';
+export * from './llm/ModelRouter.js';
+export * from './usage/pricing.js';
+export * from './usage/UsageLedger.js';
+export * from './usage/BudgetGuard.js';
+export * from './commands/budgetCommands.js';

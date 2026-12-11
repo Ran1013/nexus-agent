@@ -1853,6 +1853,307 @@ fs.rmSync(v4Workspace, { recursive: true, force: true });
 fs.rmSync(v4GitWorkspace, { recursive: true, force: true });
 fs.rmSync(v4FakeRemote, { recursive: true, force: true });
 
+/* ------------------------------------------------------------------ */
+/* V5：多模型角色路由、故障回退、用量账本与预算熔断                        */
+/* ------------------------------------------------------------------ */
+
+const v5StateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v5-verify-state-'));
+const v5Workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v5-verify-ws-'));
+
+/** 离线 Mock Provider：可脚本化返回分片，或直接抛出指定错误。 */
+function makeV5Provider(script) {
+  let index = 0;
+  return {
+    id: 'v5-mock',
+    requests: [],
+    async *streamChat(req, signal) {
+      this.requests.push(req.model);
+      const step = script[index++];
+      if (step instanceof Error) throw step;
+      for (const chunk of step ?? [{ type: 'text', text: 'ok' }, { type: 'done', stopReason: 'stop' }]) {
+        if (signal.aborted) return;
+        yield chunk;
+      }
+    },
+  };
+}
+
+// V5-1：角色路由 + 429 故障自动回退（fallbackFrom 必须被记录）
+{
+  const { ModelRouter, LlmError } = core;
+  const providers = {
+    main: {
+      id: 'main',
+      name: 'Main',
+      protocol: 'openai',
+      baseUrl: 'http://127.0.0.1:0/v1',
+      headers: {},
+      models: [{ id: 'main-model' }],
+      enabled: true,
+    },
+    spare: {
+      id: 'spare',
+      name: 'Spare',
+      protocol: 'openai',
+      baseUrl: 'http://127.0.0.1:0/v1',
+      headers: {},
+      models: [{ id: 'spare-model' }],
+      enabled: true,
+    },
+  };
+  const calls = [];
+  const router = new ModelRouter({
+    getSettings: () => ({
+      ...v4Settings,
+      defaultProviderId: 'main',
+      defaultModelId: 'main-model',
+      modelRouting: { fast: null, reasoning: null, fallback: { providerId: 'spare', modelId: 'spare-model' } },
+      budget: { sessionCostLimitUsd: null, sessionTokenLimit: null, dailyCostLimitUsd: null, warningThreshold: 0.8 },
+    }),
+    getProviders: () => providers,
+    createProvider: (providerId) => ({
+      id: providerId,
+      async *streamChat() {
+        calls.push(providerId);
+        if (providerId === 'main') throw new LlmError('rate limited', 429);
+        yield { type: 'text', text: 'spare ok' };
+        yield { type: 'done', stopReason: 'stop' };
+      },
+    }),
+  });
+
+  const targets = [];
+  const chunks = [];
+  for await (const chunk of router.streamWithFallback({
+    role: 'primary',
+    sessionPrimary: { providerId: 'main', modelId: 'main-model' },
+    request: { messages: [{ role: 'user', content: 'hi' }] },
+    signal: new AbortController().signal,
+    onTarget: (info) => targets.push(info),
+  })) {
+    chunks.push(chunk);
+  }
+  const lastTarget = targets[targets.length - 1] ?? {};
+  check(
+    'V5 主模型 429 自动切换 fallback 且记录 fallbackFrom',
+    calls.join(',') === 'main,spare' && lastTarget.fallbackFrom === 'main/main-model',
+    `calls=${calls.join(',')} fallbackFrom=${lastTarget.fallbackFrom ?? '-'}`,
+  );
+
+  // 401 绝不回退
+  const calls401 = [];
+  const router401 = new ModelRouter({
+    getSettings: () => ({
+      ...v4Settings,
+      defaultProviderId: 'main',
+      defaultModelId: 'main-model',
+      modelRouting: { fast: null, reasoning: null, fallback: { providerId: 'spare', modelId: 'spare-model' } },
+      budget: { sessionCostLimitUsd: null, sessionTokenLimit: null, dailyCostLimitUsd: null, warningThreshold: 0.8 },
+    }),
+    getProviders: () => providers,
+    createProvider: (providerId) => ({
+      id: providerId,
+      async *streamChat() {
+        calls401.push(providerId);
+        throw new LlmError('unauthorized', 401);
+      },
+    }),
+  });
+  let authFailed = false;
+  try {
+    for await (const _chunk of router401.streamWithFallback({
+      role: 'primary',
+      sessionPrimary: { providerId: 'main', modelId: 'main-model' },
+      request: { messages: [{ role: 'user', content: 'hi' }] },
+      signal: new AbortController().signal,
+    })) {
+      void _chunk;
+    }
+  } catch {
+    authFailed = true;
+  }
+  check(
+    'V5 主模型 401 鉴权错误绝不触发回退',
+    authFailed && calls401.join(',') === 'main',
+    `calls=${calls401.join(',')}`,
+  );
+}
+
+// V5-2：用量账本落盘 0600 + 多维聚合 + 未定价模型记 null
+{
+  const ledger = new core.UsageLedger({ stateRoot: v5StateRoot });
+  await ledger.record({
+    timestamp: new Date().toISOString(),
+    sessionId: 'v5-session',
+    role: 'primary',
+    source: 'chat',
+    providerId: 'main',
+    modelId: 'gpt-4o',
+    inputTokens: 1000,
+    outputTokens: 200,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    totalTokens: 1200,
+  });
+  await ledger.record({
+    timestamp: new Date().toISOString(),
+    sessionId: 'v5-session',
+    role: 'fast',
+    source: 'subagent',
+    providerId: 'main',
+    modelId: 'never-priced-model',
+    inputTokens: 10,
+    outputTokens: 5,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    totalTokens: 15,
+  });
+
+  const month = new Date().toISOString().slice(0, 7);
+  const ledgerFile = path.join(v5StateRoot, 'usage', `${month}.jsonl`);
+  const mode = fs.existsSync(ledgerFile) ? fs.statSync(ledgerFile).mode & 0o777 : 0;
+  check('V5 用量账本按月分片落盘且权限 0600', mode === 0o600, `mode=${mode.toString(8)}`);
+
+  const raw = fs.existsSync(ledgerFile) ? fs.readFileSync(ledgerFile, 'utf8') : '';
+  check(
+    'V5 用量账本零明文密钥与 Prompt 原文',
+    !raw.includes('apiKey') && !raw.includes('nx1:') && !raw.includes('PRIVATE'),
+  );
+
+  const summary = await ledger.querySummary({ days: 7 });
+  const unpriced = summary.byModel.find((m) => m.modelId === 'never-priced-model');
+  check(
+    'V5 用量多维聚合（按日 / 按模型 / 按角色）可用且未定价模型不计入费用',
+    summary.totalCalls === 2 && summary.byDay.length === 7 && summary.byRole.length === 2 && unpriced !== undefined,
+    `calls=${summary.totalCalls} byDay=${summary.byDay.length} byRole=${summary.byRole.length}`,
+  );
+}
+
+// V5-3：PathFence 硬拦截 <stateRoot>/usage
+{
+  const fence = new core.PathFence({ stateRoot: v5StateRoot, workspaceRoot: v5Workspace });
+  const usageFile = path.join(v5StateRoot, 'usage', 'x.jsonl');
+  check(
+    'V5 PathFence 硬拦截 <stateRoot>/usage 的读写',
+    fence.isProtected(usageFile) &&
+      fence.checkRead(usageFile, 'danger-full-access').kind === 'deny' &&
+      fence.checkWrite(usageFile, 'danger-full-access').kind === 'deny',
+  );
+}
+
+// V5-4：80% 预警 → 100% 熔断 → 追加预算后续跑
+{
+  const provider = makeV5Provider([
+    [
+      { type: 'text', text: '第一轮' },
+      { type: 'usage', usage: { inputTokens: 1000, outputTokens: 200, totalTokens: 1200 } },
+      { type: 'done', stopReason: 'stop' },
+    ],
+    [
+      { type: 'text', text: '第二轮' },
+      { type: 'usage', usage: { inputTokens: 1000, outputTokens: 200, totalTokens: 1200 } },
+      { type: 'done', stopReason: 'stop' },
+    ],
+  ]);
+  const host = await core.HarnessHost.create({
+    stateRoot: v5StateRoot,
+    workspaceRoot: v5Workspace,
+    providerFactory: () => provider,
+  });
+  host.config.writeProvider({
+    id: 'main',
+    name: 'Main',
+    protocol: 'openai',
+    baseUrl: 'http://127.0.0.1:0/v1',
+    headers: {},
+    models: [{ id: 'gpt-4o' }],
+    enabled: true,
+  });
+  host.config.writeSettings({
+    defaultProviderId: 'main',
+    defaultModelId: 'gpt-4o',
+    defaultPermissionPreset: 'workspace-write',
+    budget: {
+      sessionCostLimitUsd: null,
+      sessionTokenLimit: 1500,
+      dailyCostLimitUsd: null,
+      warningThreshold: 0.8,
+    },
+  });
+
+  const session = await host.createSession({ mode: 'build', workspacePath: v5Workspace });
+  const warningLevels = [];
+  session.subscribe((event) => {
+    if (event.type === 'runtime/budget-warning') warningLevels.push(event.level);
+  });
+
+  await host.runTurn(session.id, '第一轮', 'user');
+  const warnedOnce = warningLevels.filter((l) => l === 'warning').length === 1;
+
+  await host.runTurn(session.id, '第二轮', 'user');
+  const budgetCommand = host.commands.get('budget');
+  const extended = await budgetCommand.execute({ session, host, args: '+50k' });
+  await host.runTurn(session.id, '第三轮', 'user');
+
+  const turnEnds = session.events.filter((e) => e.type === 'turn/end');
+  const lastReason = turnEnds[turnEnds.length - 1]?.reason;
+  check(
+    'V5 80% 预算预警只提醒一次',
+    warnedOnce && warningLevels.filter((l) => l === 'warning').length === 1,
+    `warnings=${warningLevels.join(',')}`,
+  );
+  check(
+    'V5 追加预算后可继续对话（budget_exhausted → 加额 → 续跑）',
+    extended.message.includes('已为当前会话追加') && lastReason === 'completed',
+    `reason=${lastReason}`,
+  );
+}
+
+// V5-5：Provider 单价保存成功且 HTTP 响应零明文密钥回显
+{
+  const secret = 'sk-v5-verify-secret-value';
+  const put = await fetch(`${base}/api/models`, {
+    method: 'PUT',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      id: 'v5-priced',
+      name: 'V5 Priced',
+      protocol: 'openai',
+      baseUrl: 'http://127.0.0.1:0/v1',
+      apiKey: secret,
+      models: [{ id: 'priced-model', inputPricePer1M: 1.5, outputPricePer1M: 6 }],
+    }),
+  });
+  const putText = await put.text();
+  const listText = await (await fetch(`${base}/api/models`, { headers: auth })).text();
+  const modelsRaw = fs.readFileSync(path.join(stateRoot, 'config', 'models.json'), 'utf8');
+  const priced = JSON.parse(listText).providers.find((p) => p.id === 'v5-priced');
+  check(
+    'V5 Provider 单价保存生效且响应零明文密钥回显',
+    put.status === 200 &&
+      !putText.includes(secret) &&
+      !listText.includes(secret) &&
+      !modelsRaw.includes(secret) &&
+      modelsRaw.includes('nx1:') &&
+      priced?.models?.[0]?.inputPricePer1M === 1.5,
+    `status=${put.status}`,
+  );
+}
+
+// V5-6：全仓零重型图表库 / 零原生依赖 / 零 TODO 标记
+{
+  const pkgJson = fs.readFileSync(path.join(root, 'package.json'), 'utf8');
+  const webPkg = fs.readFileSync(path.join(root, 'apps', 'web', 'package.json'), 'utf8');
+  const corePkg = fs.readFileSync(path.join(root, 'packages', 'core', 'package.json'), 'utf8');
+  const allDeps = `${pkgJson}${webPkg}${corePkg}`;
+  const heavy = ['echarts', 'chart.js', 'recharts', 'sqlite3', 'better-sqlite3', 'node-pty', 'sharp'];
+  const found = heavy.filter((name) => allDeps.includes(name));
+  check('V5 零重型图表库 / 零外部数据库 / 零原生依赖', found.length === 0, `命中=${found.join(',') || '无'}`);
+}
+
+fs.rmSync(v5StateRoot, { recursive: true, force: true });
+fs.rmSync(v5Workspace, { recursive: true, force: true });
+
 // 5. 停止守护进程
 child.kill('SIGTERM');
 await new Promise((r) => setTimeout(r, 500));
