@@ -48,6 +48,14 @@ export interface AgentLoopOptions {
   providerId?: string;
   /** V4：零侵入快照管理器。 */
   checkpoints?: import('../checkpoints/CheckpointManager.js').CheckpointManager;
+  /** V5：多模型角色路由器（提供角色解析与 429/5xx 故障自动回退）。 */
+  modelRouter?: import('../llm/ModelRouter.js').ModelRouter;
+  /** V5：本次轮次的角色槽位（默认 primary）。 */
+  modelRole?: 'primary' | 'fast' | 'reasoning';
+  /** V5：会话主模型（角色解析的 primary 兜底来源）。 */
+  sessionPrimary?: { providerId: string | null; modelId: string | null };
+  /** V5：每次 LLM 调用结束后的用量回调（用于写入用量账本）。 */
+  onUsage?: (usage: import('../llm/types.js').LlmCallUsage) => void;
 }
 
 export interface TurnOutcome {
@@ -198,25 +206,55 @@ export class AgentLoop {
         let text = '';
         let reasoning = '';
         const toolCalls: LlmToolCall[] = [];
-        let usage: { inputTokens?: number; outputTokens?: number; totalTokens?: number } | undefined;
+        let usage: {
+          inputTokens?: number;
+          outputTokens?: number;
+          totalTokens?: number;
+          cacheReadTokens?: number;
+          cacheWriteTokens?: number;
+        } | undefined;
         let sawToolUse = false;
+        // V5：本次调用最终生效的模型（发生故障回退时会带上 fallbackFrom）
+        let effectiveModel: {
+          providerId?: string;
+          modelId?: string;
+          role?: 'primary' | 'fast' | 'reasoning';
+          fallbackFrom?: string;
+        } = {};
 
         try {
-          const stream = this.options.provider.streamChat(
-            {
-              model: this.options.model,
-              messages: messages.map((m) => ({
-                role: m.role,
-                content: m.content,
-                toolCallId: m.toolCallId,
-                toolCalls: m.toolCalls,
-                images: m.images,
-              })),
-              tools: tools.length > 0 ? tools : undefined,
-              apiKey: undefined,
-            },
-            controller.signal,
-          );
+          const request = {
+            messages: messages.map((m) => ({
+              role: m.role,
+              content: m.content,
+              toolCallId: m.toolCallId,
+              toolCalls: m.toolCalls,
+              images: m.images,
+            })),
+            tools: tools.length > 0 ? tools : undefined,
+            apiKey: undefined,
+          };
+
+          // V5：走路由器时按角色解析模型，并在 429/5xx/网络故障时自动切换备用模型。
+          const stream = this.options.modelRouter
+            ? this.options.modelRouter.streamWithFallback({
+                role: this.options.modelRole ?? 'primary',
+                sessionPrimary: this.options.sessionPrimary ?? null,
+                request,
+                signal: controller.signal,
+                onTarget: (info) => {
+                  effectiveModel = {
+                    providerId: info.providerId,
+                    modelId: info.modelId,
+                    role: info.role,
+                    fallbackFrom: info.fallbackFrom,
+                  };
+                },
+              })
+            : this.options.provider.streamChat(
+                { model: this.options.model, ...request },
+                controller.signal,
+              );
 
           for await (const chunk of stream) {
             if (controller.signal.aborted) {
@@ -234,6 +272,16 @@ export class AgentLoop {
             } else if (chunk.type === 'usage') {
               usage = chunk.usage;
             }
+          }
+          if (usage) {
+            this.options.onUsage?.({
+              inputTokens: usage.inputTokens,
+              outputTokens: usage.outputTokens,
+              totalTokens: usage.totalTokens,
+              cacheReadTokens: usage.cacheReadTokens,
+              cacheWriteTokens: usage.cacheWriteTokens,
+              ...effectiveModel,
+            });
           }
         } catch (err) {
           error = (err as Error).message;
@@ -253,7 +301,8 @@ export class AgentLoop {
           content: text,
           reasoning: reasoning || undefined,
           toolCalls: toolCalls.map((c) => ({ id: c.id, name: c.name, args: c.args })),
-          usage,
+          // V5：用量事件同时携带实际生效的模型与角色（发生回退时含 fallbackFrom）
+          usage: usage ? { ...usage, ...effectiveModel } : undefined,
         });
 
         if (reason === 'cancelled') {

@@ -31,6 +31,35 @@ const THINKING_BUDGET_TOKENS = 2048;
 /** 开启 thinking 时的 max_tokens 下限，必须大于 THINKING_BUDGET_TOKENS。 */
 const MIN_MAX_TOKENS = 4096;
 
+/** Anthropic usage 负载（缓存 Token 独立统计，不会重复计入 input_tokens）。 */
+interface AnthropicUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
+}
+
+/**
+ * 归一化 Anthropic usage。
+ *
+ * Anthropic 语义：`input_tokens` 只含**非缓存**输入，缓存命中与缓存写入分别
+ * 记在 `cache_read_input_tokens` / `cache_creation_input_tokens`，
+ * 因此这里直接拆分即可，不存在重复计费。
+ */
+function toUsagePayload(usage: AnthropicUsage): {
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+} {
+  return {
+    inputTokens: usage.input_tokens,
+    outputTokens: usage.output_tokens,
+    cacheReadTokens: usage.cache_read_input_tokens,
+    cacheWriteTokens: usage.cache_creation_input_tokens,
+  };
+}
+
 /**
  * Anthropic Messages 兼容协议适配器。
  * 覆盖官方 Claude 以及兼容该协议（/v1/messages + SSE）的国产模型端点。
@@ -157,8 +186,8 @@ export class AnthropicProvider implements LlmProvider {
           partial_json?: string;
           stop_reason?: string | null;
         };
-        message?: { usage?: { input_tokens?: number; output_tokens?: number } };
-        usage?: { input_tokens?: number; output_tokens?: number };
+        message?: { usage?: AnthropicUsage };
+        usage?: AnthropicUsage;
         error?: { message?: string };
       };
       try {
@@ -171,10 +200,7 @@ export class AnthropicProvider implements LlmProvider {
         case 'message_start': {
           const usage = event.message?.usage;
           if (usage) {
-            yield {
-              type: 'usage',
-              usage: { inputTokens: usage.input_tokens, outputTokens: usage.output_tokens },
-            };
+            yield { type: 'usage', usage: toUsagePayload(usage) };
           }
           break;
         }
@@ -204,10 +230,7 @@ export class AnthropicProvider implements LlmProvider {
           else if (reason === 'max_tokens') stopReason = 'length';
           const usage = event.usage;
           if (usage) {
-            yield {
-              type: 'usage',
-              usage: { inputTokens: usage.input_tokens, outputTokens: usage.output_tokens },
-            };
+            yield { type: 'usage', usage: toUsagePayload(usage) };
           }
           break;
         }

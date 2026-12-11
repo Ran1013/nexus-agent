@@ -43,13 +43,41 @@ export type LlmStreamChunk =
   | { type: 'text'; text: string }
   | { type: 'reasoning'; text: string }
   | { type: 'tool_call'; id: string; name: string; args: Record<string, unknown> }
-  | { type: 'usage'; usage: { inputTokens?: number; outputTokens?: number; totalTokens?: number } }
+  | {
+      type: 'usage';
+      usage: {
+        inputTokens?: number;
+        outputTokens?: number;
+        totalTokens?: number;
+        /** V5：缓存命中的输入 Token（Provider 层已从 inputTokens 中拆出）。 */
+        cacheReadTokens?: number;
+        /** V5：写入缓存的输入 Token。 */
+        cacheWriteTokens?: number;
+      };
+    }
   | { type: 'done'; stopReason: 'stop' | 'tool_use' | 'length' | 'error' | 'aborted' };
 
 export interface LlmProvider {
   readonly id: string;
   streamChat(req: LlmStreamRequest, signal: AbortSignal): AsyncIterable<LlmStreamChunk>;
   listModels?(): Promise<{ id: string; name?: string }[]>;
+}
+
+/** 一次 LLM 调用的用量与路由信息（写入用量账本）。 */
+export interface LlmCallUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  /** 实际生效的 Provider。 */
+  providerId?: string;
+  /** 实际生效的模型。 */
+  modelId?: string;
+  /** 本次调用承担的角色槽位。 */
+  role?: 'primary' | 'fast' | 'reasoning';
+  /** 触发故障回退时的原目标模型标识。 */
+  fallbackFrom?: string;
 }
 
 export class LlmError extends Error {

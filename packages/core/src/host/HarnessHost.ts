@@ -36,6 +36,7 @@ import type { LlmProvider } from '../llm/types.js';
 import { AgentLoop } from '../loop/AgentLoop.js';
 import { SystemPromptAssembler, type SkillCatalogEntry } from '../loop/SystemPromptAssembler.js';
 import { compactSession } from '../loop/Compactor.js';
+import { ModelRouter } from '../llm/ModelRouter.js';
 import { Session } from './Session.js';
 import { SlashCommandRegistry, type HostFacade, type SlashCommandContext } from '../commands/types.js';
 import { registerBasicCommands } from '../commands/basicCommands.js';
@@ -149,6 +150,8 @@ export class HarnessHost implements HostFacade {
   readonly checkpoints: CheckpointManager;
   /** V4：工作区变更审查服务。 */
   readonly workspaceDiff: WorkspaceDiffService;
+  /** V5：多模型角色路由器（角色解析 + 429/5xx 故障自动回退）。 */
+  readonly modelRouter: ModelRouter;
 
   private readonly runtimes = new Map<string, SessionRuntime>();
   private readonly defaultWorkspaceRoot: string;
@@ -158,6 +161,8 @@ export class HarnessHost implements HostFacade {
   private readonly environmentKind: string;
   private skills: SkillCatalogEntry[] = [];
   private seatbeltAvailable = false;
+  /** V5：模型路由告警（例如槽位 Provider 被禁用后的自动回落）。 */
+  private readonly pendingWarnings: string[] = [];
 
   private constructor(options: HarnessHostOptions) {
     this.stateRoot = resolveStateRoot(options.stateRoot);
@@ -172,6 +177,19 @@ export class HarnessHost implements HostFacade {
       ? () => options.env as ExecutionEnvironment
       : (root: string) => new LocalExecutionEnvironment({ workspaceRoot: root });
     this.sshTransportFactory = options.sshTransportFactory;
+
+    this.modelRouter = new ModelRouter({
+      getSettings: () => this.config.readSettings(),
+      getProviders: () => this.config.readProviders(),
+      createProvider: (providerId) => {
+        const provider = this.config.readProviders()[providerId];
+        if (!provider) return null;
+        return this.providerFactory ? this.providerFactory(provider) : buildProvider(provider);
+      },
+      onWarning: (message) => {
+        this.pendingWarnings.push(message);
+      },
+    });
 
     this.skillLoader = new SkillLoader({ stateRoot: this.stateRoot });
     this.channels = new ChannelManager({
@@ -203,8 +221,9 @@ export class HarnessHost implements HostFacade {
         if (overrideRoot && env.kind === 'local') return this.envFactory(overrideRoot);
         return env;
       },
+      // V5：子 Agent 走角色路由（read-only → fast 槽位）
+      modelRouter: this.modelRouter,
     });
-
     for (const tool of [...fileTools, bashTool, askUserTool, planSubmitTool, skillReadTool, spawnSubagentTool, goalManageTool]) {
       this.registry.register(tool);
     }
@@ -241,6 +260,8 @@ export class HarnessHost implements HostFacade {
     this.distillEngine = new DistillEngine({
       memoryStore: this.memoryStore,
       draftStore: this.draftStore,
+      // V5：复盘统一走角色路由的 fast 槽位（平滑替代旧 auxiliaryProviderId 逻辑）
+      modelRouter: this.modelRouter,
       resolveAuxiliary: () => this.resolveAuxiliaryModel(),
       resolveSessionModel: (session) => {
         const provider = this.createProvider(session);
@@ -871,6 +892,13 @@ export class HarnessHost implements HostFacade {
       supportsVision: this.supportsVision(session),
       providerId: session.providerId ?? undefined,
       checkpoints: this.checkpoints,
+      // V5：/plan 规划生成阶段走 reasoning 槽位，普通执行走 primary 槽位。
+      modelRouter: this.modelRouter,
+      modelRole: session.planMode === 'plan' ? 'reasoning' : 'primary',
+      sessionPrimary: {
+        providerId: session.providerId ?? null,
+        modelId: session.modelId ?? null,
+      },
     });
     runtime.currentLoop = loop;
     try {
@@ -1122,7 +1150,14 @@ export class HarnessHost implements HostFacade {
   async compact(session: Session): Promise<string> {
     const provider = this.createProvider(session);
     if (!provider) return '尚未配置模型，无法压缩上下文。';
-    return compactSession(session, provider, session.modelId ?? '');
+    return compactSession(session, provider, session.modelId ?? '', {
+      // V5：上下文压缩统一走 fast 槽位
+      router: this.modelRouter,
+      sessionPrimary: {
+        providerId: session.providerId ?? null,
+        modelId: session.modelId ?? null,
+      },
+    });
   }
 
   listSkillNames(): string[] {
@@ -1252,6 +1287,13 @@ export class HarnessHost implements HostFacade {
       ? this.providerFactory(providerConfig)
       : buildProvider(providerConfig);
     return { provider, model: settings.auxiliaryModelId };
+  }
+
+  /** 取出并清空待广播的模型路由告警。 */
+  takeRoutingWarnings(): string[] {
+    const out = [...this.pendingWarnings];
+    this.pendingWarnings.length = 0;
+    return out;
   }
 
   /** 向全部会话广播草稿更新事件。 */

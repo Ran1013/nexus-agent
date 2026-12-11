@@ -15,6 +15,8 @@ import { Session } from '../host/Session.js';
 import type { ToolRegistry } from '../tools/ToolRegistry.js';
 import type { PluginRegistry } from '../plugins/PluginRegistry.js';
 import type { LlmProvider } from '../llm/types.js';
+import type { LlmCallUsage } from '../llm/types.js';
+import type { ModelRouter } from '../llm/ModelRouter.js';
 import { subagentDir } from '../paths.js';
 
 export type SubagentMode = 'read-only' | 'inherit' | 'worktree';
@@ -62,6 +64,16 @@ export interface SubagentManagerOptions {
    * 远程 SSH 会话下必须复用同一套 SSH 环境，绝不能退回本地环境。
    */
   createEnvironment?: (parent: Session, overrideRoot?: string) => ExecutionEnvironment;
+  /**
+   * V5：模型路由器。
+   *
+   * - `read-only` 子 Agent 默认走 `fast` 槽位（便宜快速模型）；
+   * - `inherit` / `worktree` 沿用 `primary` 槽位；
+   * - 任务显式指定模型时以显式模型为准，不参与角色路由。
+   */
+  modelRouter?: ModelRouter;
+  /** V5：子 Agent 用量回调（用于写入用量账本）。 */
+  onUsage?: (usage: LlmCallUsage, sessionId: string) => void;
 }
 
 /** 子 Agent 一律屏蔽的交互 / 顶层专属工具。 */
@@ -187,7 +199,7 @@ export class SubagentManager {
         depth: childDepth,
       });
 
-      const resolved = this.resolveTaskModel(parent, task);
+      const resolved = this.resolveTaskModel(parent, task, mode);
       const { providerId, modelId, provider } = resolved;
       if (!provider || !modelId) {
         const failed: SubagentResult = {
@@ -237,6 +249,13 @@ export class SubagentManager {
         session: child,
         provider,
         model: modelId,
+        // V5：子 Agent 走角色路由（read-only → fast 槽位），并支持故障自动回退。
+        modelRouter: task.model?.trim() ? undefined : this.options.modelRouter,
+        modelRole: mode === 'read-only' ? 'fast' : 'primary',
+        sessionPrimary: {
+          providerId: parent.providerId ?? null,
+          modelId: parent.modelId ?? null,
+        },
         registry: this.options.tools,
         approval,
         questions,
@@ -305,26 +324,45 @@ export class SubagentManager {
 
   /**
    * 解析子 Agent 使用的模型：
-   * - 未指定 → 继承父会话的 provider / model
+   * - 未指定 → V5 走角色路由（`read-only` 用 fast 槽位，其余用 primary 槽位）；
    * - `modelId`（不含斜杠）→ 同 provider 下的模型覆盖
    * - `providerId/modelId` → 跨 provider 覆盖
    */
   private resolveTaskModel(
     parent: Session,
     task: SubagentTask,
+    mode: SubagentMode,
   ): { providerId: string | null; modelId: string | null; provider: LlmProvider | null } {
     const base = this.options.resolveModel(parent);
     const spec = task.model?.trim();
-    if (!spec) return base;
-
-    const idx = spec.indexOf('/');
-    if (idx > 0) {
-      const providerId = spec.slice(0, idx);
-      const modelId = spec.slice(idx + 1);
-      const provider = this.options.resolveProvider?.(providerId) ?? null;
-      if (provider && modelId) return { providerId, modelId, provider };
+    if (spec) {
+      const idx = spec.indexOf('/');
+      if (idx > 0) {
+        const providerId = spec.slice(0, idx);
+        const modelId = spec.slice(idx + 1);
+        const provider = this.options.resolveProvider?.(providerId) ?? null;
+        if (provider && modelId) return { providerId, modelId, provider };
+      }
+      if (base.provider) return { ...base, modelId: spec };
+      return base;
     }
-    if (base.provider) return { ...base, modelId: spec };
+
+    // V5：角色路由（read-only → fast；inherit / worktree → primary）
+    const router = this.options.modelRouter;
+    if (router) {
+      const role = mode === 'read-only' ? 'fast' : 'primary';
+      const routed = router.resolve(role, {
+        providerId: base.providerId,
+        modelId: base.modelId,
+      });
+      if (routed) {
+        return {
+          providerId: routed.providerId,
+          modelId: routed.modelId,
+          provider: routed.provider,
+        };
+      }
+    }
     return base;
   }
 

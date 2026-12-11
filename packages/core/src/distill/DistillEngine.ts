@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import type { LlmProvider } from '../llm/types.js';
+import type { LlmCallUsage } from '../llm/types.js';
+import type { ModelRouter } from '../llm/ModelRouter.js';
 import type { Session } from '../host/Session.js';
 import type { MemoryStore } from '../memory/MemoryStore.js';
 import type { DraftStore } from '../drafts/DraftStore.js';
@@ -31,6 +33,13 @@ export type DistillOutput = z.infer<typeof DistillOutputSchema>;
 export interface DistillEngineOptions {
   memoryStore: MemoryStore;
   draftStore: DraftStore;
+  /**
+   * V5：模型路由器。
+   *
+   * 复盘统一走 `fast` 槽位（便宜快速模型），并在 429/5xx 时自动回退。
+   * 留空时回退到下面的 `resolveAuxiliary` / `resolveSessionModel` 旧逻辑。
+   */
+  modelRouter?: ModelRouter;
   /** 解析辅助模型（返回 null 表示回退到当前会话模型）。 */
   resolveAuxiliary: () => { provider: LlmProvider; model: string } | null;
   /** 当前会话模型的回退解析器。 */
@@ -39,6 +48,8 @@ export interface DistillEngineOptions {
   listSkills: () => { name: string; description: string }[];
   /** 读取某个已有技能的 SKILL.md 全文。 */
   readSkill: (name: string) => Promise<string | null>;
+  /** V5：复盘用量回调（用于写入用量账本）。 */
+  onUsage?: (usage: LlmCallUsage) => void;
 }
 
 export type DistillMode = 'auto' | 'memory' | 'skill';
@@ -77,13 +88,69 @@ export class DistillEngine {
   /* ----------------------------- 核心 ----------------------------- */
 
   private async run(session: Session, mode: DistillMode, hint?: string): Promise<number> {
+    const prompt = await this.buildPrompt(session, mode, hint);
+    const router = this.options.modelRouter;
+    if (router) {
+      // V5：复盘走 fast 槽位 + 故障自动回退。
+      const raw = await this.callRoutedModel(router, session, prompt);
+      const output = parseDistillOutput(raw);
+      return this.applyProposals(session, output.proposals, mode);
+    }
     const target = this.options.resolveAuxiliary() ?? this.options.resolveSessionModel(session);
     if (!target) throw new Error('尚未配置可用模型，无法复盘。');
 
-    const prompt = await this.buildPrompt(session, mode, hint);
     const raw = await this.callModel(target.provider, target.model, prompt);
     const output = parseDistillOutput(raw);
     return this.applyProposals(session, output.proposals, mode);
+  }
+
+  /** 通过路由器调用复盘模型（fast 槽位 + 429/5xx 自动回退）。 */
+  private async callRoutedModel(
+    router: ModelRouter,
+    session: Session,
+    prompt: string,
+  ): Promise<string> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 120_000);
+    const usage: LlmCallUsage = {};
+    try {
+      const stream = router.streamWithFallback({
+        role: 'fast',
+        sessionPrimary: {
+          providerId: session.providerId ?? null,
+          modelId: session.modelId ?? null,
+        },
+        request: {
+          messages: [
+            { role: 'system', content: DISTILL_SYSTEM_PROMPT },
+            { role: 'user', content: prompt },
+          ],
+          apiKey: undefined,
+        },
+        signal: controller.signal,
+        onTarget: (info) => {
+          usage.providerId = info.providerId;
+          usage.modelId = info.modelId;
+          usage.role = info.role;
+          usage.fallbackFrom = info.fallbackFrom;
+        },
+      });
+      let text = '';
+      for await (const chunk of stream) {
+        if (chunk.type === 'text') text += chunk.text;
+        if (chunk.type === 'usage') {
+          usage.inputTokens = chunk.usage.inputTokens;
+          usage.outputTokens = chunk.usage.outputTokens;
+          usage.totalTokens = chunk.usage.totalTokens;
+          usage.cacheReadTokens = chunk.usage.cacheReadTokens;
+          usage.cacheWriteTokens = chunk.usage.cacheWriteTokens;
+        }
+      }
+      this.options.onUsage?.(usage);
+      return text;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** 调用辅助模型并收集纯文本输出。 */

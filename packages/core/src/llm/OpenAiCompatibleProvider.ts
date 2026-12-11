@@ -143,7 +143,12 @@ export class OpenAiCompatibleProvider implements LlmProvider {
           };
           finish_reason?: string | null;
         }[];
-        usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+        usage?: {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          total_tokens?: number;
+          prompt_tokens_details?: { cached_tokens?: number };
+        };
         error?: { message?: string };
       };
       try {
@@ -176,12 +181,18 @@ export class OpenAiCompatibleProvider implements LlmProvider {
               : 'stop';
       }
       if (json.usage) {
+        // OpenAI 语义：prompt_tokens **包含**缓存命中部分，
+        // 这里拆成「非缓存输入 + 缓存命中」，避免后续费用计算重复计费。
+        const cachedTokens = json.usage.prompt_tokens_details?.cached_tokens ?? 0;
+        const promptTokens = json.usage.prompt_tokens;
         yield {
           type: 'usage',
           usage: {
-            inputTokens: json.usage.prompt_tokens,
+            inputTokens:
+              promptTokens === undefined ? undefined : Math.max(0, promptTokens - cachedTokens),
             outputTokens: json.usage.completion_tokens,
             totalTokens: json.usage.total_tokens,
+            cacheReadTokens: cachedTokens > 0 ? cachedTokens : undefined,
           },
         };
       }
