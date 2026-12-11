@@ -82,4 +82,7 @@ export * from './llm/ModelRouter.js';
 export * from './usage/pricing.js';
 export * from './usage/UsageLedger.js';
 export * from './usage/BudgetGuard.js';
+export * from './knowledge/Tokenizer.js';
+export * from './knowledge/Chunker.js';
+export * from './knowledge/KnowledgeStore.js';
 export * from './commands/budgetCommands.js';
