@@ -1,4 +1,5 @@
 import type {
+  CheckpointSummary,
   GoalState,
   MessageView,
   PermissionPreset,
@@ -9,7 +10,7 @@ import type {
   SessionView,
   ToolStepView,
 } from '@nexus/protocol';
-import type { AttachmentRef } from '@nexus/protocol';
+import type { AttachmentRef, SessionEnvironment } from '@nexus/protocol';
 import type { LlmImagePart } from '../llm/types.js';
 
 type Ev = SessionEvent;
@@ -92,6 +93,12 @@ export function deriveModelMessages(events: Ev[]): ModelMessage[] {
         toolCallId: e.callId,
         content: e.isError ? `[tool error] ${e.content}` : e.content,
       });
+    } else if (isType(e, 'checkpoint/restored')) {
+      // 回滚不删除历史对话，但必须让模型知道「此前的修改已被撤销」。
+      messages.push({
+        role: 'user',
+        content: `[系统通知] 用户已将工作区文件回滚至检查点 ${e.checkpointId}（还原文件：${e.restoredPaths.join('、') || '无'}，移除新建文件：${e.deletedPaths.join('、') || '无'}）。此前对话中对这些文件的旧修改已被撤销，后续操作请重新 read_file 以当前最新文件为准。`,
+      });
     }
   }
 
@@ -129,6 +136,10 @@ export function projectSessionView(
     activation: 'disarmed',
     revision: 0,
   };
+
+  const environment: SessionEnvironment = created?.environment ?? { kind: 'local' };
+  const checkpoints: CheckpointSummary[] = [];
+  const checkpointByTurnId = new Map<string, string>();
 
   const messages: MessageView[] = [];
   const toolStepByCallId = new Map<string, ToolStepView>();
@@ -243,6 +254,22 @@ export function projectSessionView(
     } else if (isType(e, 'turn/end')) {
       running = false;
       if (e.reason === 'error' && e.error) lastError = e.error;
+    } else if (isType(e, 'checkpoint/created')) {
+      checkpointByTurnId.set(e.turnId, e.checkpointId);
+      checkpoints.push({
+        id: e.checkpointId,
+        sessionId,
+        turnId: e.turnId,
+        createdAt: e.timestamp,
+        triggerTool: e.triggerTool,
+        reason: e.reason,
+        environmentKind: environment.kind === 'ssh' ? 'ssh' : 'local',
+        scope: e.scope,
+        fileCount: e.fileCount,
+        workspacePath,
+      });
+    } else if (isType(e, 'checkpoint/restored')) {
+      // 回滚事件不删除任何历史消息，只在模型上下文中注入系统通知。
     } else if (isType(e, 'subagent/spawned')) {
       subagentByCallId.set(e.subSessionId, {
         subSessionId: e.subSessionId,
@@ -258,6 +285,25 @@ export function projectSessionView(
         sub.worktreePath = e.worktreePath;
         sub.diffStat = e.diffStat;
       }
+    }
+  }
+
+  // 把「触发了检查点的轮次」关联到该轮的消息气泡上（前端显示「回滚到此轮前」入口）
+  if (checkpointByTurnId.size > 0) {
+    const turnOfMessage = new Map<string, string>();
+    let currentTurnId: string | undefined;
+    for (const e of events) {
+      if (isType(e, 'turn/start')) currentTurnId = e.turnId;
+      else if (isType(e, 'turn/end')) currentTurnId = undefined;
+      else if ((isType(e, 'user/message') || isType(e, 'assistant/message')) && currentTurnId) {
+        turnOfMessage.set(e.id, currentTurnId);
+      }
+    }
+    for (const message of messages) {
+      const turnId = turnOfMessage.get(message.id);
+      if (!turnId) continue;
+      const checkpointId = checkpointByTurnId.get(turnId);
+      if (checkpointId) message.checkpointId = checkpointId;
     }
   }
 
@@ -303,6 +349,8 @@ export function projectSessionView(
     pendingApproval,
     pendingQuestion,
     parentSessionId: created?.parentSessionId ?? null,
+    environment,
+    checkpoints: checkpoints.reverse(),
   };
 }
 
@@ -348,5 +396,6 @@ export function projectSessionSummary(sessionId: string, events: Ev[]): SessionS
     messageCount: view.messages.length,
     hasPendingApproval: view.pendingApproval !== null,
     parentSessionId: view.parentSessionId,
+    environment: view.environment,
   };
 }

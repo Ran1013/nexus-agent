@@ -1,5 +1,7 @@
 import path from 'node:path';
 import { ToolDeniedError, type ToolContext, type ToolDefinition, type ToolResult } from '../types.js';
+import { captureBeforeWrite } from '../../checkpoints/checkpointHooks.js';
+import { resolveEffectiveWorkspaceRoot } from '../../env/types.js';
 
 const MAX_LINES = 800;
 const MAX_BYTES = 48 * 1024;
@@ -69,6 +71,8 @@ export const writeFileTool: ToolDefinition = {
     const abs = await ctx.env.resolvePath(target);
     const real = await ctx.fence.resolveReal(abs);
     await ctx.guards.allowWrite(real);
+    // V4：真正落盘之前先拍快照（零侵入影子存储，业务工作区零污染）
+    await captureBeforeWrite(ctx, 'write_file', real, target);
     await ctx.env.writeFile(target, content);
     return { content: `已写入 ${real}（${Buffer.byteLength(content, 'utf8')} 字节）` };
   },
@@ -145,6 +149,8 @@ export const editFileTool: ToolDefinition = {
       changes.push(`- ${preview(edit.oldString)}\n+ ${preview(edit.newString)}`);
     }
 
+    // V4：真正落盘之前先拍快照
+    await captureBeforeWrite(ctx, 'edit_file', real, target);
     await ctx.env.writeFile(target, content);
     return { content: `已修改 ${real}\n${changes.join('\n')}` };
   },
@@ -167,7 +173,9 @@ export const globSearchTool: ToolDefinition = {
   async execute(args, ctx): Promise<ToolResult> {
     const pattern = String(args['pattern'] ?? '');
     if (!pattern) return { content: '缺少参数 pattern', isError: true };
-    const cwd = args['path'] ? path.resolve(ctx.workspaceRoot, String(args['path'])) : ctx.workspaceRoot;
+    const cwd = args['path']
+      ? await ctx.env.resolvePath(String(args['path']))
+      : await ctx.env.resolvePath(ctx.workspaceRoot);
     const abs = await ctx.env.resolvePath(cwd);
     const real = await ctx.fence.resolveReal(abs);
     await ctx.guards.allowRead(real);
@@ -199,7 +207,9 @@ export const grepSearchTool: ToolDefinition = {
   async execute(args, ctx): Promise<ToolResult> {
     const pattern = String(args['pattern'] ?? '');
     if (!pattern) return { content: '缺少参数 pattern', isError: true };
-    const root = args['path'] ? path.resolve(ctx.workspaceRoot, String(args['path'])) : ctx.workspaceRoot;
+    const root = args['path']
+      ? await ctx.env.resolvePath(String(args['path']))
+      : await ctx.env.resolvePath(ctx.workspaceRoot);
     const abs = await ctx.env.resolvePath(root);
     const real = await ctx.fence.resolveReal(abs);
     await ctx.guards.allowRead(real);
@@ -211,8 +221,17 @@ export const grepSearchTool: ToolDefinition = {
       maxResults: args['maxResults'] !== undefined ? Number(args['maxResults']) : 100,
     });
     if (matches.length === 0) return { content: '没有匹配结果' };
+    // 相对路径必须相对**执行环境的**工作区根目录计算：
+    // 远程会话的工作区根目录可能是 `~`，用本机 path.relative 会算出垃圾路径。
+    const envRoot = await resolveEffectiveWorkspaceRoot(ctx.env);
     const text = matches
-      .map((m) => `${path.relative(ctx.workspaceRoot, m.file) || m.file}:${m.line}: ${m.text}`)
+      .map((m) => {
+        const rel =
+          ctx.env.kind === 'local'
+            ? path.relative(envRoot, m.file)
+            : path.posix.relative(envRoot, m.file);
+        return `${rel || m.file}:${m.line}: ${m.text}`;
+      })
       .join('\n');
     return { content: text, metadata: { count: matches.length } };
   },

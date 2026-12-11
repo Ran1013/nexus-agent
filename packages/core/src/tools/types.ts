@@ -8,6 +8,7 @@ import type { SkillLoader } from '../skills/SkillLoader.js';
 import type { SubagentManager } from '../subagent/SubagentManager.js';
 import type { GoalDriver } from '../goal/GoalDriver.js';
 import type { Session } from '../host/Session.js';
+import type { CheckpointManager } from '../checkpoints/CheckpointManager.js';
 
 export class ToolDeniedError extends Error {
   constructor(message: string) {
@@ -61,6 +62,10 @@ export interface ToolContext {
   signal: AbortSignal;
   /** macOS sandbox-exec 是否可用（可用时 bash 自动套 Seatbelt profile）。 */
   seatbeltAvailable?: boolean;
+  /** V4：零侵入快照管理器（写操作前惰性拍取检查点）。 */
+  checkpoints?: CheckpointManager;
+  /** V4：当前轮次 id（同一轮最多产生一个检查点）。 */
+  turnId?: string;
   onProgress?: (detail: string) => void;
 }
 
