@@ -4,6 +4,7 @@ import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
 import {
   ApprovalDecisionRequestSchema,
+  CheckpointStoreStatusSchema,
   CreateSessionRequestSchema,
   CronUpsertSchema,
   DraftAcceptRequestSchema,
@@ -15,7 +16,9 @@ import {
   PlanDecisionRequestSchema,
   ProviderUpsertRequestSchema,
   QuestionAnswerRequestSchema,
+  RollbackRequestSchema,
   SettingsSchema,
+  SshProfileSchema,
   SubmitRequestSchema,
   TestModelRequestSchema,
   WebToolsTestRequestSchema,
@@ -179,6 +182,11 @@ export function createApp(options: AppOptions): Hono {
 
   app.post('/api/sessions', async (c) => {
     const body = CreateSessionRequestSchema.parse(await c.req.json().catch(() => ({})));
+    // 远程 SSH 会话：主机档案必须真实存在，否则 404（绝不静默退回本地会话）
+    if (body.environment?.kind === 'ssh') {
+      const profile = host.config.readSshProfile(body.environment.profileId);
+      if (!profile) return c.json({ error: 'SSH 主机档案不存在' }, 404);
+    }
     const session = await host.createSession(body);
     return c.json(session.view(), 201);
   });
@@ -680,6 +688,106 @@ export function createApp(options: AppOptions): Hono {
       return c.json({ ok: true, botName: '（未探测）' });
     }
     const result = await probe.call(adapter);
+    return c.json(result);
+  });
+
+  /* --------------------------- V4 变更与检查点 --------------------------- */
+
+  app.get('/api/sessions/:id/diff', async (c) => {
+    const session = host.getSession(c.req.param('id'));
+    if (!session) return c.json({ error: '会话不存在' }, 404);
+    const env = host.createEnvironment(session);
+    const diff = await host.workspaceDiff.getWorkspaceDiff({
+      sessionId: session.id,
+      env,
+      workspaceRoot: session.workspaceRoot,
+    });
+    return c.json(diff);
+  });
+
+  app.get('/api/sessions/:id/checkpoints', async (c) => {
+    const session = host.getSession(c.req.param('id'));
+    if (!session) return c.json({ error: '会话不存在' }, 404);
+    const checkpoints = await host.checkpoints.listCheckpoints(session.id);
+    return c.json({ checkpoints });
+  });
+
+  app.get('/api/sessions/:id/checkpoints/:checkpointId/diff', async (c) => {
+    const session = host.getSession(c.req.param('id'));
+    if (!session) return c.json({ error: '会话不存在' }, 404);
+    const env = host.createEnvironment(session);
+    const preview = await host.checkpoints.previewRollback({
+      sessionId: session.id,
+      env,
+      checkpointId: c.req.param('checkpointId'),
+    });
+    return c.json(preview);
+  });
+
+  app.post('/api/sessions/:id/checkpoints/:checkpointId/rollback', async (c) => {
+    const session = host.getSession(c.req.param('id'));
+    if (!session) return c.json({ error: '会话不存在' }, 404);
+    // 运行中的会话回滚会造成并发写冲突，必须先停止当前轮次
+    if (session.view().status === 'running') {
+      return c.json({ error: '会话正在运行，请先停止当前轮次再回滚' }, 409);
+    }
+    const body = RollbackRequestSchema.parse(await c.req.json().catch(() => ({})));
+    const env = host.createEnvironment(session);
+    const result = await host.checkpoints.rollback({
+      session,
+      env,
+      checkpointId: c.req.param('checkpointId'),
+      paths: body.paths,
+    });
+    session.emitRuntime({
+      type: 'runtime/session-state',
+      sessionId: session.id,
+      view: session.view(),
+    });
+    return c.json({ ok: true, ...result, view: session.view() });
+  });
+
+  app.get('/api/checkpoints/status', async (c) => {
+    const status = await host.checkpoints.status();
+    return c.json(CheckpointStoreStatusSchema.parse(status));
+  });
+
+  app.post('/api/checkpoints/prune', async (c) => {
+    await host.checkpoints.pruneIfNeeded();
+    const status = await host.checkpoints.status();
+    return c.json(CheckpointStoreStatusSchema.parse(status));
+  });
+
+  app.post('/api/checkpoints/clear', async (c) => {
+    await host.checkpoints.clear();
+    const status = await host.checkpoints.status();
+    return c.json(CheckpointStoreStatusSchema.parse(status));
+  });
+
+  /* --------------------------- V4 远程 SSH 主机档案 --------------------------- */
+
+  app.get('/api/ssh/profiles', (c) => {
+    // 绝不返回明文 privateKey
+    return c.json({ profiles: host.config.readSshProfileViews() });
+  });
+
+  app.put('/api/ssh/profiles/:id', async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = SshProfileSchema.parse({ ...(body as Record<string, unknown>), id: c.req.param('id') });
+    const view = host.config.upsertSshProfile(parsed);
+    return c.json(view);
+  });
+
+  app.delete('/api/ssh/profiles/:id', (c) => {
+    const ok = host.config.removeSshProfile(c.req.param('id'));
+    if (!ok) return c.json({ error: 'SSH 主机档案不存在' }, 404);
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/ssh/profiles/:id/test', async (c) => {
+    const profile = host.config.readSshProfile(c.req.param('id'));
+    if (!profile) return c.json({ error: 'SSH 主机档案不存在' }, 404);
+    const result = await host.probeSshProfile(profile);
     return c.json(result);
   });
 
