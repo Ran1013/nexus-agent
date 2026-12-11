@@ -9,6 +9,7 @@ import { MessageItem } from '../components/MessageItem';
 import { PlanCard } from '../components/PlanCard';
 import { QuestionCard } from '../components/QuestionCard';
 import { DraftCard } from '../components/DraftCard';
+import { WorkspaceChangesDrawer } from '../components/WorkspaceChangesDrawer';
 import { EmptyState } from '../components/ui';
 
 export function ChatView() {
@@ -17,6 +18,14 @@ export function ChatView() {
   const sseError = useAppStore((s) => s.sseError);
   const drafts = useAppStore((s) => s.drafts);
   const loadDrafts = useAppStore((s) => s.loadDrafts);
+  const changesOpen = useAppStore((s) => s.changesDrawerOpen);
+  const closeChanges = useAppStore((s) => s.closeChangesDrawer);
+  const openChanges = useAppStore((s) => s.openChangesDrawer);
+
+  /** 从消息气泡的「回滚到此轮前」入口打开抽屉并直接定位到该检查点的差异预览。 */
+  const openChangesForCheckpoint = (checkpointId: string): void => {
+    openChanges(checkpointId);
+  };
   const bottomRef = useRef<HTMLDivElement>(null);
 
   const lastText = stream?.text ?? '';
@@ -49,7 +58,8 @@ export function ChatView() {
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="flex min-h-0 flex-1">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <EnvironmentBar />
       <GoalBanner />
 
@@ -65,7 +75,11 @@ export function ChatView() {
         ) : (
           <div className="flex flex-col divide-y" style={{ borderColor: 'var(--app-border)' }}>
             {view.messages.map((message) => (
-              <MessageItem key={message.id} message={message} />
+              <MessageItem
+                key={message.id}
+                message={message}
+                onRollback={openChangesForCheckpoint}
+              />
             ))}
           </div>
         )}
@@ -106,6 +120,12 @@ export function ChatView() {
       </div>
 
       <Composer />
+      </div>
+      {changesOpen ? (
+        <div className="w-[26rem] shrink-0" style={{ maxWidth: '42vw' }}>
+          <WorkspaceChangesDrawer onClose={closeChanges} />
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { FolderPlus, MessageSquarePlus, Search, Trash2, X } from 'lucide-react';
+import { FolderPlus, MessageSquarePlus, Search, Server, Trash2, X } from 'lucide-react';
 import type { SessionSummary } from '@nexus/protocol';
 import { useAppStore } from '../store/appStore';
 import { cn, groupSessions } from '../lib/utils';
@@ -66,7 +66,14 @@ function SessionRow({ session }: { session: SessionSummary }) {
     >
       <StatusDot session={session} />
       <div className="min-w-0 flex-1">
-        <div className="truncate text-[13px] font-medium">{session.title || '未命名会话'}</div>
+        <div className="truncate text-[13px] font-medium">
+          {session.environment?.kind === 'ssh' ? (
+            <span className="mr-1" style={{ color: 'var(--app-accent)' }} title="远程 SSH 会话">
+              [SSH]
+            </span>
+          ) : null}
+          {session.title || '未命名会话'}
+        </div>
         <div className="truncate text-[11px] muted">
           {session.mode === 'build' ? 'Build' : 'Chat'} · {session.messageCount} 条消息
           {session.workspacePath ? ` · ${session.workspacePath}` : ''}
@@ -132,8 +139,13 @@ export function Sidebar() {
   const searchSessions = useAppStore((s) => s.searchSessions);
   const openSession = useAppStore((s) => s.openSession);
   const [query, setQuery] = useState('');
+  const sshProfiles = useAppStore((s) => s.sshProfiles);
+  const loadSshProfiles = useAppStore((s) => s.loadSshProfiles);
   const [showBuild, setShowBuild] = useState(false);
   const [workspacePath, setWorkspacePath] = useState('');
+  const [showSsh, setShowSsh] = useState(false);
+  const [sshProfileId, setSshProfileId] = useState('');
+  const [sshWorkspacePath, setSshWorkspacePath] = useState('');
 
   // 搜索防抖 250ms：本地过滤标题的同时，向后端请求对话正文检索
   useEffect(() => {
@@ -157,6 +169,13 @@ export function Sidebar() {
   }, [sessions, query]);
 
   const groups = useMemo(() => groupSessions(filtered), [filtered]);
+
+  // SSH 主机档案列表（侧边栏新建远程会话时需要）
+  useEffect(() => {
+    void loadSshProfiles();
+  }, [loadSshProfiles]);
+
+  const selectedSshProfile = sshProfiles.find((profile) => profile.id === sshProfileId);
 
   return (
     <aside
@@ -197,6 +216,62 @@ export function Sidebar() {
             >
               创建 Build 会话
             </Button>
+          </div>
+        ) : null}
+        <Button className="w-full" disabled={busy} onClick={() => setShowSsh((prev) => !prev)}>
+          <Server size={14} />
+          远程 SSH 主机（Build）
+          {showSsh ? <X size={12} className="ml-auto" /> : null}
+        </Button>
+        {showSsh ? (
+          <div className="flex flex-col gap-2 rounded-lg p-2" style={{ background: 'var(--app-panel-2)' }}>
+            {sshProfiles.length === 0 ? (
+              <p className="px-1 text-[11px] muted">
+                尚未配置 SSH 主机，请到「设置 → 远程 SSH 主机」添加。
+              </p>
+            ) : (
+              <>
+                <select
+                  className="select"
+                  value={sshProfileId}
+                  onChange={(event) => {
+                    const nextId = event.target.value;
+                    setSshProfileId(nextId);
+                    const profile = sshProfiles.find((item) => item.id === nextId);
+                    setSshWorkspacePath(profile?.defaultWorkspacePath ?? '~');
+                  }}
+                >
+                  <option value="">选择 SSH 主机…</option>
+                  {sshProfiles.map((profile) => (
+                    <option key={profile.id} value={profile.id}>
+                      {profile.name}（{profile.username ? `${profile.username}@` : ''}
+                      {profile.host}:{profile.port}）
+                    </option>
+                  ))}
+                </select>
+                <input
+                  className="input font-mono text-[12px]"
+                  placeholder="远端工作目录（如 ~/app）"
+                  value={sshWorkspacePath}
+                  onChange={(event) => setSshWorkspacePath(event.target.value)}
+                />
+                <Button
+                  variant="primary"
+                  disabled={busy || !sshProfileId}
+                  onClick={() => {
+                    if (!sshProfileId) return;
+                    void createSession(
+                      'build',
+                      sshWorkspacePath.trim() || selectedSshProfile?.defaultWorkspacePath,
+                      { kind: 'ssh', profileId: sshProfileId },
+                    );
+                    setShowSsh(false);
+                  }}
+                >
+                  创建远程会话
+                </Button>
+              </>
+            )}
           </div>
         ) : null}
       </div>

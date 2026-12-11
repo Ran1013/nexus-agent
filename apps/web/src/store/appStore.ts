@@ -9,11 +9,13 @@ import type {
   PermissionPreset,
   ProviderView,
   RuntimeStreamEvent,
+  SessionEnvironment,
   SessionSearchHit,
   SessionSummary,
   SessionView,
   Settings,
   SkillSummary,
+  SshProfileView,
   ToolStepView,
 } from '@nexus/protocol';
 import {
@@ -117,6 +119,14 @@ export interface AppState {
   cronTasks: CronTask[];
   settings: Settings | null;
 
+  /* V4：远程 SSH 主机档案 */
+  sshProfiles: SshProfileView[];
+
+  /** V4：「变更与回滚」抽屉开关。 */
+  changesDrawerOpen: boolean;
+  /** V4：抽屉打开时应直接定位的检查点 id。 */
+  changesDrawerCheckpointId: string | null;
+
   /* V2：三层记忆与草稿 */
   memoryLayers: { user: MemoryDocument; global: MemoryDocument; project: MemoryDocument } | null;
   knownProjects: { projectHash: string; workspaceRoot: string; updatedAt: string | null }[];
@@ -141,7 +151,11 @@ export interface AppState {
 
   navigate: (nav: NavKey) => void;
   refreshSessions: () => Promise<void>;
-  createSession: (mode: 'chat' | 'build', workspacePath?: string) => Promise<void>;
+  createSession: (
+    mode: 'chat' | 'build',
+    workspacePath?: string,
+    environment?: SessionEnvironment,
+  ) => Promise<void>;
   openSession: (sessionId: string) => Promise<void>;
   deleteSession: (sessionId: string) => Promise<void>;
   submit: (content: string, attachmentIds?: string[]) => Promise<void>;
@@ -157,6 +171,11 @@ export interface AppState {
   loadMcp: () => Promise<void>;
   loadCron: () => Promise<void>;
   loadSettings: () => Promise<void>;
+  loadSshProfiles: () => Promise<void>;
+  openChangesDrawer: (checkpointId?: string) => void;
+  closeChangesDrawer: () => void;
+  /** 重新拉取当前会话视图（不重连 SSE，不清空流式缓冲）。 */
+  refreshCurrentView: () => Promise<void>;
 
   setModelForm: (form: ModelFormState | null) => void;
   saveModel: () => Promise<void>;
@@ -384,6 +403,9 @@ export const useAppStore = create<AppState>((set, get) => {
     mcpServers: [],
     cronTasks: [],
     settings: null,
+    sshProfiles: [],
+    changesDrawerOpen: false,
+    changesDrawerCheckpointId: null,
 
     memoryLayers: null,
     knownProjects: [],
@@ -485,12 +507,13 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
-    async createSession(mode, workspacePath) {
+    async createSession(mode, workspacePath, environment) {
       set({ busy: true });
       try {
         const created = await api.createSession({
           mode,
           ...(workspacePath ? { workspacePath } : {}),
+          ...(environment ? { environment } : {}),
         });
         await get().refreshSessions();
         set({
@@ -639,6 +662,34 @@ export const useAppStore = create<AppState>((set, get) => {
       try {
         const { tasks } = await api.listCron();
         set({ cronTasks: tasks });
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    openChangesDrawer(checkpointId) {
+      set({ changesDrawerOpen: true, changesDrawerCheckpointId: checkpointId ?? null });
+    },
+
+    closeChangesDrawer() {
+      set({ changesDrawerOpen: false, changesDrawerCheckpointId: null });
+    },
+
+    async refreshCurrentView() {
+      const sessionId = get().activeSessionId;
+      if (!sessionId) return;
+      try {
+        const view = await api.getSession(sessionId);
+        set({ view });
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async loadSshProfiles() {
+      try {
+        const { profiles } = await api.listSshProfiles();
+        set({ sshProfiles: profiles });
       } catch (err) {
         report(err);
       }

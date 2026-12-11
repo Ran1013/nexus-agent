@@ -1,4 +1,4 @@
-import { FolderOpen, Loader2 } from 'lucide-react';
+import { Camera, FolderOpen, Loader2, Server } from 'lucide-react';
 import type { PermissionPreset } from '@nexus/protocol';
 import { useAppStore } from '../store/appStore';
 import { cn } from '../lib/utils';
@@ -16,6 +16,8 @@ export function EnvironmentBar() {
   const switchPermission = useAppStore((s) => s.switchPermission);
   const connected = useAppStore((s) => s.connected);
   const sseError = useAppStore((s) => s.sseError);
+  const openChanges = useAppStore((s) => s.openChangesDrawer);
+  const changesOpen = useAppStore((s) => s.changesDrawerOpen);
 
   if (!view) return null;
 
@@ -26,12 +28,46 @@ export function EnvironmentBar() {
       className="flex shrink-0 flex-wrap items-center gap-2 border-b px-4 py-2"
       style={{ borderColor: 'var(--app-border)', background: 'var(--app-panel)' }}
     >
-      <span className="chip" title={view.workspacePath}>
-        <FolderOpen size={12} />
-        <span className="max-w-[26ch] truncate font-mono">
-          {view.workspacePath || '未绑定目录'}
+      {view.environment?.kind === 'ssh' ? (
+        <span
+          className="chip"
+          style={{ color: 'var(--app-accent)' }}
+          title={`远程 SSH 主机：${view.environment.profileId}`}
+        >
+          <Server size={12} />
+          <span className="font-mono">
+            SSH · {view.environment.profileId}
+          </span>
+          <span className="max-w-[22ch] truncate font-mono opacity-70">
+            {view.workspacePath}
+          </span>
         </span>
-      </span>
+      ) : (
+        <span className="chip" title={view.workspacePath}>
+          <FolderOpen size={12} />
+          <span className="max-w-[26ch] truncate font-mono">
+            {view.workspacePath || '未绑定目录'}
+          </span>
+        </span>
+      )}
+
+      {view.mode === 'build' ? (
+        <button
+          type="button"
+          className="chip"
+          style={changesOpen ? { color: 'var(--app-accent)' } : undefined}
+          title="查看当前工作区变更与检查点历史"
+          onClick={() => openChanges()}
+        >
+          <Camera size={12} />
+          变更与快照
+          {view.checkpoints && view.checkpoints.length > 0 ? (
+            <span className="rounded-full px-1.5 text-[10px]" style={{ background: 'var(--app-panel-2)' }}>
+              {view.checkpoints.length}
+            </span>
+          ) : null}
+        </button>
+      ) : null}
 
       <select
         className="select w-auto min-w-[14rem]"

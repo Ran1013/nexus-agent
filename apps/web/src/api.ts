@@ -1,5 +1,7 @@
 import type {
   AttachmentRef,
+  CheckpointStoreStatus,
+  CheckpointSummary,
   CronTask,
   CreateSessionRequest,
   DraftDetail,
@@ -14,11 +16,13 @@ import type {
   ProviderView,
   ProviderUpsertRequest,
   RuntimeStreamEvent,
+  SessionEnvironment,
   SessionSearchHit,
   SessionSummary,
   SessionView,
   Settings,
   SkillSummary,
+  SshProfileView,
   TestModelRequest,
   WebToolsConfigView,
 } from '@nexus/protocol';
@@ -233,6 +237,81 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({}),
     }),
+  /* --------------------------- V4 变更与检查点 --------------------------- */
+
+  /** 当前工作区未提交变更（Git HEAD 优先 / 会话基线快照回退）。 */
+  getWorkspaceDiff: (sessionId: string) =>
+    request<{
+      basis: 'git-head' | 'baseline-checkpoint' | 'empty';
+      branch?: string | null;
+      changes: {
+        path: string;
+        status: 'added' | 'modified' | 'deleted';
+        additions: number;
+        deletions: number;
+        binary?: boolean;
+        diffLines: { type: 'context' | 'add' | 'del'; text: string }[];
+      }[];
+      totalAdditions: number;
+      totalDeletions: number;
+    }>(`/api/sessions/${encodeURIComponent(sessionId)}/diff`),
+
+  listCheckpoints: (sessionId: string) =>
+    request<{ checkpoints: CheckpointSummary[] }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/checkpoints`,
+    ),
+
+  previewCheckpoint: (sessionId: string, checkpointId: string) =>
+    request<{
+      checkpoint: CheckpointSummary;
+      changes: {
+        path: string;
+        status: 'added' | 'modified' | 'deleted';
+        additions: number;
+        deletions: number;
+        binary?: boolean;
+        diffLines: { type: 'context' | 'add' | 'del'; text: string }[];
+      }[];
+      totalAdditions: number;
+      totalDeletions: number;
+    }>(`/api/sessions/${encodeURIComponent(sessionId)}/checkpoints/${encodeURIComponent(checkpointId)}/diff`),
+
+  rollbackCheckpoint: (sessionId: string, checkpointId: string, paths?: string[]) =>
+    request<{
+      ok: boolean;
+      restoredPaths: string[];
+      deletedPaths: string[];
+      backupCheckpointId: string;
+    }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/checkpoints/${encodeURIComponent(checkpointId)}/rollback`,
+      { method: 'POST', body: JSON.stringify(paths && paths.length > 0 ? { paths } : {}) },
+    ),
+
+  checkpointStatus: () => request<CheckpointStoreStatus>('/api/checkpoints/status'),
+  pruneCheckpoints: () =>
+    request<CheckpointStoreStatus>('/api/checkpoints/prune', { method: 'POST', body: JSON.stringify({}) }),
+  clearCheckpoints: () =>
+    request<CheckpointStoreStatus>('/api/checkpoints/clear', { method: 'POST', body: JSON.stringify({}) }),
+
+  /* --------------------------- V4 远程 SSH 主机 --------------------------- */
+
+  listSshProfiles: () => request<{ profiles: SshProfileView[] }>('/api/ssh/profiles'),
+
+  saveSshProfile: (id: string, body: Partial<SshProfileView> & { privateKey?: string }) =>
+    request<SshProfileView>(`/api/ssh/profiles/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+
+  removeSshProfile: (id: string) =>
+    request<{ ok: boolean }>(`/api/ssh/profiles/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  testSshProfile: (id: string) =>
+    request<{ ok: boolean; uname?: string; remoteHome?: string; error?: string }>(
+      `/api/ssh/profiles/${encodeURIComponent(id)}/test`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+
   searchSessions: (query: string, limit = 10) => {
     const params = new URLSearchParams({ q: query, limit: String(limit) });
     return request<{ hits: SessionSearchHit[] }>(`/api/sessions/search?${params.toString()}`);

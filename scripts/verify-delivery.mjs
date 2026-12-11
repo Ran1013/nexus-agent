@@ -2,7 +2,7 @@
  * 交付前自检脚本：验证 Web 静态托管、鉴权、参考目录零污染、测试不污染真实 ~/.nexus-agent。
  * 用法：node scripts/verify-delivery.mjs
  */
-import { spawn, execFile } from 'node:child_process';
+import { spawn, execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -1481,6 +1481,377 @@ check(
   }
   fs.rmSync(stopStateRoot, { recursive: true, force: true });
 }
+
+/* ================================================================== */
+/* V4：零侵入快照回滚 + 远程 SSH 执行环境                             */
+/* ================================================================== */
+
+// 全部 V4 自检都在独立临时目录中完成（绝不触碰宿主真实 ~/.nexus-agent 与 ~/.ssh）。
+const v4StateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v4-verify-state-'));
+const v4Workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v4-verify-ws-'));
+const v4GitWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v4-verify-git-'));
+const v4FakeRemote = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v4-verify-fake-'));
+
+const core = await import(
+  path.join(root, 'packages', 'core', 'dist', 'index.js')
+);
+
+const v4Settings = {
+  defaultProviderId: null,
+  defaultModelId: null,
+  defaultPermissionPreset: 'workspace-write',
+  stepBudget: 24,
+  seatbeltEnabled: true,
+  defaultMaxRounds: 50,
+  distillEnabled: true,
+  distillMinToolCalls: 8,
+  auxiliaryProviderId: null,
+  auxiliaryModelId: null,
+  checkpointsEnabled: true,
+  checkpointMaxPerProject: 20,
+  checkpointMaxFileSizeMb: 10,
+  checkpointMaxTotalSizeMb: 500,
+};
+
+/** 构造一个最小会话宿主（只实现检查点所需的事件追加能力）。 */
+function makeV4Session(id) {
+  const events = [];
+  return {
+    id,
+    events,
+    append: async (event) => {
+      events.push(event);
+      return event;
+    },
+  };
+}
+
+// V4-1：非 Git 普通目录的零侵入快照与整轮回滚
+{
+  fs.writeFileSync(path.join(v4Workspace, 'keep.txt'), 'keep');
+  fs.writeFileSync(path.join(v4Workspace, 'edit.txt'), 'original');
+  fs.writeFileSync(path.join(v4Workspace, 'del.txt'), 'to-delete');
+
+  const checkpoints = new core.CheckpointManager({
+    stateRoot: v4StateRoot,
+    getSettings: () => v4Settings,
+  });
+  const session = makeV4Session('v4-nongit');
+  const env = new core.LocalExecutionEnvironment({ workspaceRoot: v4Workspace });
+
+  const checkpointId = await checkpoints.ensureLocalTurnCheckpoint({
+    session,
+    turnId: 'turn-1',
+    triggerTool: 'write_file',
+    reason: 'V4 自检快照',
+    workspaceRoot: v4Workspace,
+  });
+
+  fs.writeFileSync(path.join(v4Workspace, 'edit.txt'), 'modified');
+  fs.writeFileSync(path.join(v4Workspace, 'fresh.txt'), 'brand-new');
+  fs.rmSync(path.join(v4Workspace, 'del.txt'));
+
+  const before = await checkpoints.previewRollback({
+    sessionId: session.id,
+    env,
+    checkpointId,
+  });
+  check(
+    'V4 非 Git 目录回滚预览输出红绿行级差异',
+    before.changes.some((c) => c.path === 'edit.txt' && c.status === 'modified') &&
+      before.totalAdditions > 0,
+    `变更文件数=${before.changes.length}`,
+  );
+
+  const result = await checkpoints.rollback({ session, env, checkpointId });
+  check(
+    'V4 非 Git 目录整轮回滚 100% 还原被改文件并清理新建文件',
+    fs.readFileSync(path.join(v4Workspace, 'edit.txt'), 'utf8') === 'original' &&
+      fs.readFileSync(path.join(v4Workspace, 'del.txt'), 'utf8') === 'to-delete' &&
+      !fs.existsSync(path.join(v4Workspace, 'fresh.txt')) &&
+      fs.readFileSync(path.join(v4Workspace, 'keep.txt'), 'utf8') === 'keep',
+    `还原=${result.restoredPaths.join(',')} 删除=${result.deletedPaths.join(',')}`,
+  );
+
+  // V4-2：单文件选择性回滚
+  fs.writeFileSync(path.join(v4Workspace, 'a.txt'), 'a-original');
+  fs.writeFileSync(path.join(v4Workspace, 'b.txt'), 'b-original');
+  const selectiveSession = makeV4Session('v4-selective');
+  const selectiveId = await checkpoints.ensureLocalTurnCheckpoint({
+    session: selectiveSession,
+    turnId: 'turn-2',
+    triggerTool: 'write_file',
+    reason: 'V4 单文件回滚快照',
+    workspaceRoot: v4Workspace,
+  });
+  fs.writeFileSync(path.join(v4Workspace, 'a.txt'), 'a-changed');
+  fs.writeFileSync(path.join(v4Workspace, 'b.txt'), 'b-changed');
+  await checkpoints.rollback({
+    session: selectiveSession,
+    env,
+    checkpointId: selectiveId,
+    paths: ['a.txt'],
+  });
+  check(
+    'V4 单文件选择性回滚不影响其他已改文件',
+    fs.readFileSync(path.join(v4Workspace, 'a.txt'), 'utf8') === 'a-original' &&
+      fs.readFileSync(path.join(v4Workspace, 'b.txt'), 'utf8') === 'b-changed',
+  );
+
+  // V4-3：回滚自动生成 pre-rollback 兜底快照
+  const backupList = await checkpoints.listCheckpoints(session.id);
+  const backup = backupList.find((c) => c.id === result.backupCheckpointId);
+  check(
+    'V4 回滚自动生成 pre-rollback 兜底快照（可二次撤销）',
+    backup?.scope === 'pre-rollback',
+    `scope=${backup?.scope ?? '缺失'}`,
+  );
+
+  // V4-4：快照文件全部落在 <stateRoot>/checkpoints，业务工作区零污染
+  check(
+    'V4 快照 100% 落在 <stateRoot>/checkpoints，业务工作区零影子文件',
+    fs.existsSync(path.join(v4StateRoot, 'checkpoints')) &&
+      !fs.existsSync(path.join(v4Workspace, '.nexus-checkpoint')) &&
+      !fs.existsSync(path.join(v4Workspace, '.nexus')),
+  );
+}
+
+// V4-5：Git 工作区的零侵入拍快照与回滚（绝不伪造 commit / branch / stash）
+{
+  const git = (args) =>
+    execFileSync('git', args, { cwd: v4GitWorkspace, encoding: 'utf8' }).trim();
+  git(['init', '-q']);
+  git(['config', 'user.email', 'verify@example.com']);
+  git(['config', 'user.name', 'Nexus Verify']);
+  fs.writeFileSync(path.join(v4GitWorkspace, 'tracked.txt'), 'committed\n');
+  git(['add', '.']);
+  git(['commit', '-q', '-m', 'base']);
+
+  const commitsBefore = git(['log', '--oneline']);
+  const stashBefore = git(['stash', 'list']);
+  const branchesBefore = git(['branch', '--list']);
+  const statusBefore = git(['status', '--porcelain']);
+
+  const checkpoints = new core.CheckpointManager({
+    stateRoot: v4StateRoot,
+    getSettings: () => v4Settings,
+  });
+  const session = makeV4Session('v4-git');
+  const env = new core.LocalExecutionEnvironment({ workspaceRoot: v4GitWorkspace });
+  const checkpointId = await checkpoints.ensureLocalTurnCheckpoint({
+    session,
+    turnId: 'turn-git',
+    triggerTool: 'write_file',
+    reason: 'V4 Git 目录快照',
+    workspaceRoot: v4GitWorkspace,
+  });
+  fs.writeFileSync(path.join(v4GitWorkspace, 'tracked.txt'), 'changed\n');
+  fs.writeFileSync(path.join(v4GitWorkspace, 'untracked.txt'), 'x\n');
+  await checkpoints.rollback({ session, env, checkpointId });
+
+  check(
+    'V4 Git 工作区回滚后 commit / branch / stash / status 历史完全不变',
+    git(['log', '--oneline']) === commitsBefore &&
+      git(['stash', 'list']) === stashBefore &&
+      git(['branch', '--list']) === branchesBefore &&
+      git(['status', '--porcelain']) === statusBefore &&
+      fs.readFileSync(path.join(v4GitWorkspace, 'tracked.txt'), 'utf8') === 'committed\n',
+  );
+  check(
+    'V4 Git 工作区回滚后无 .nexus-* 脏文件残留',
+    fs.readdirSync(v4GitWorkspace).every((name) => !name.startsWith('.nexus')),
+  );
+}
+
+// V4-6：SSH 主机档案安全（参数注入拦截 + 私钥密文 + 0600 + 响应零明文）
+{
+  let injectedBlocked = false;
+  try {
+    core.validateSshTarget({ host: '-oProxyCommand=touch /tmp/pwned', port: 22 });
+  } catch {
+    injectedBlocked = true;
+  }
+  check('V4 SSH 主机名以 - 开头（-oProxyCommand 注入）被 100% 拒绝', injectedBlocked);
+
+  let userBlocked = false;
+  try {
+    core.validateSshTarget({ host: 'example.com', username: '-oProxyCommand=id', port: 22 });
+  } catch {
+    userBlocked = true;
+  }
+  check('V4 SSH 用户名以 - 开头被 100% 拒绝', userBlocked);
+
+  let colonBlocked = false;
+  try {
+    core.validateSshTarget({ host: 'root:hunter2', port: 22 });
+  } catch (err) {
+    colonBlocked = /:<hidden>/.test(err.message) && !/hunter2/.test(err.message);
+  }
+  check('V4 SSH 单冒号密码串被拒绝且报错脱敏', colonBlocked);
+
+  const v4ConfigRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v4-verify-ssh-'));
+  const store = new core.ConfigStore(core.nexusPaths(v4ConfigRoot));
+  const pem = [
+    '-----BEGIN OPENSSH PRIVATE KEY-----',
+    'b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ',
+    '-----END OPENSSH PRIVATE KEY-----',
+  ].join('\n');
+  const view = store.upsertSshProfile({
+    id: 'verify',
+    name: '自检主机',
+    host: '10.0.1.8',
+    port: 22,
+    username: 'ubuntu',
+    authMode: 'pastedKey',
+    privateKey: pem,
+    defaultWorkspacePath: '~/app',
+    connectTimeoutSec: 15,
+  });
+  const sshFileRaw = fs.readFileSync(core.nexusPaths(v4ConfigRoot).sshFile, 'utf8');
+  const pemPath = core.nexusPaths(v4ConfigRoot).sshKeysDir + path.sep + 'verify.pem';
+  check(
+    'V4 ssh.json 中粘贴私钥为 nx1: 密文（磁盘无明文）',
+    sshFileRaw.includes('nx1:') && !sshFileRaw.includes('BEGIN OPENSSH PRIVATE KEY'),
+  );
+  check(
+    'V4 SSH 档案脱敏视图零明文私钥回显',
+    view.hasPrivateKey === true &&
+      view.privateKey === undefined &&
+      !JSON.stringify(view).includes('BEGIN OPENSSH PRIVATE KEY'),
+  );
+  check(
+    'V4 物化的 .pem 权限严格 0600',
+    fs.existsSync(pemPath) && (fs.statSync(pemPath).mode & 0o777) === 0o600,
+  );
+  store.removeSshProfile('verify');
+  check('V4 删除 SSH 档案后物化的 .pem 被清理', !fs.existsSync(pemPath));
+  fs.rmSync(v4ConfigRoot, { recursive: true, force: true });
+}
+
+// V4-7：REST API 层的 SSH 档案保护（响应零明文 + 注入 400）
+{
+  const putResp = await fetch(`${base}/api/ssh/profiles/verify-api`, {
+    method: 'PUT',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name: '自检主机',
+      host: '10.0.1.8',
+      port: 22,
+      username: 'ubuntu',
+      authMode: 'pastedKey',
+      privateKey: [
+        '-----BEGIN OPENSSH PRIVATE KEY-----',
+        'b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ',
+        '-----END OPENSSH PRIVATE KEY-----',
+      ].join('\n'),
+      defaultWorkspacePath: '~/app',
+      connectTimeoutSec: 15,
+    }),
+  });
+  const putText = await putResp.text();
+  check(
+    'V4 PUT /api/ssh/profiles 响应零明文私钥回显',
+    putResp.status === 200 && !putText.includes('BEGIN OPENSSH PRIVATE KEY'),
+    `status=${putResp.status}`,
+  );
+
+  const listText = await (await fetch(`${base}/api/ssh/profiles`, { headers: auth })).text();
+  check(
+    'V4 GET /api/ssh/profiles 响应零明文私钥回显',
+    !listText.includes('BEGIN OPENSSH PRIVATE KEY'),
+  );
+
+  const sshJsonOnDisk = fs.readFileSync(path.join(stateRoot, 'config', 'ssh.json'), 'utf8');
+  check(
+    'V4 守护进程落盘的 ssh.json 中私钥为 nx1: 密文',
+    sshJsonOnDisk.includes('nx1:') && !sshJsonOnDisk.includes('BEGIN OPENSSH PRIVATE KEY'),
+  );
+
+  const evilResp = await fetch(`${base}/api/ssh/profiles/evil`, {
+    method: 'PUT',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name: 'evil',
+      host: '-oProxyCommand=touch /tmp/pwned',
+      port: 22,
+      authMode: 'agent',
+      defaultWorkspacePath: '~',
+      connectTimeoutSec: 15,
+    }),
+  });
+  check('V4 SSH 参数注入的主机名在 REST 层被 400 拦截', evilResp.status === 400, `status=${evilResp.status}`);
+}
+
+// V4-8：LoopbackSshTransport 远程会话读写与回滚闭环（纯离线）
+{
+  const transport = new core.LoopbackSshTransport({ fakeRemoteRoot: v4FakeRemote });
+  const remoteWorkspace = path.join(v4FakeRemote, 'home', 'dev', 'app');
+  fs.mkdirSync(remoteWorkspace, { recursive: true });
+  fs.writeFileSync(path.join(remoteWorkspace, 'existing.txt'), 'original\n');
+
+  const env = new core.SshExecutionEnvironment({ transport, workspaceRoot: remoteWorkspace });
+  const checkpoints = new core.CheckpointManager({
+    stateRoot: v4StateRoot,
+    getSettings: () => v4Settings,
+  });
+  const session = makeV4Session('v4-ssh');
+
+  // 写前备份：先拍一次 touched-files 快照，再写入远端文件
+  const checkpointId = await checkpoints.captureRemoteFileBeforeWrite({
+    session,
+    turnId: 'turn-ssh',
+    env,
+    targetPath: path.join(remoteWorkspace, 'existing.txt'),
+    triggerTool: 'write_file',
+    reason: 'V4 远端写前备份',
+  });
+  await env.writeFile(path.join(remoteWorkspace, 'existing.txt'), 'modified\n');
+  await checkpoints.captureRemoteFileBeforeWrite({
+    session,
+    turnId: 'turn-ssh',
+    env,
+    targetPath: path.join(remoteWorkspace, 'fresh.txt'),
+    triggerTool: 'write_file',
+    reason: 'V4 远端写前备份',
+  });
+  await env.writeFile(path.join(remoteWorkspace, 'fresh.txt'), 'brand-new\n');
+
+  const remoteCheckpoints = await checkpoints.listCheckpoints(session.id);
+  check(
+    'V4 SSH 会话写前触发 touched-files 快照',
+    remoteCheckpoints.length === 1 && remoteCheckpoints[0].scope === 'touched-files',
+    `scope=${remoteCheckpoints[0]?.scope ?? '缺失'}`,
+  );
+
+  const remoteResult = await checkpoints.rollback({
+    session,
+    env,
+    checkpointId,
+  });
+  check(
+    'V4 SSH 会话回滚还原远端被改文件并删除远端新建文件',
+    fs.readFileSync(path.join(remoteWorkspace, 'existing.txt'), 'utf8') === 'original\n' &&
+      !fs.existsSync(path.join(remoteWorkspace, 'fresh.txt')),
+    `还原=${remoteResult.restoredPaths.join(',')} 删除=${remoteResult.deletedPaths.join(',')}`,
+  );
+
+  // 特殊文件名（空格 / 单引号 / $VAR）不得产生命令注入
+  const evilName = `weird 'quoted' $VAR && touch pwned.txt file.txt`;
+  await env.writeFile(path.join(remoteWorkspace, evilName), 'safe\n');
+  const evilRead = await env.readFile(path.join(remoteWorkspace, evilName));
+  check(
+    'V4 SSH 特殊文件名读写正常且无命令注入',
+    evilRead.content.includes('safe') && !fs.existsSync(path.join(remoteWorkspace, 'pwned.txt')),
+  );
+
+  const probe = await transport.probe();
+  check('V4 LoopbackSshTransport 探测返回远端 uname 与家目录', probe.ok === true && Boolean(probe.uname));
+}
+
+fs.rmSync(v4StateRoot, { recursive: true, force: true });
+fs.rmSync(v4Workspace, { recursive: true, force: true });
+fs.rmSync(v4GitWorkspace, { recursive: true, force: true });
+fs.rmSync(v4FakeRemote, { recursive: true, force: true });
 
 // 5. 停止守护进程
 child.kill('SIGTERM');

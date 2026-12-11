@@ -1,5 +1,5 @@
 import type { MessageView } from '@nexus/protocol';
-import { Bot, Clock, Send, User } from 'lucide-react';
+import { Bot, Camera, Clock, Send, User } from 'lucide-react';
 import { useState } from 'react';
 import { formatClock } from '../lib/utils';
 import { Markdown } from './Markdown';
@@ -13,7 +13,13 @@ const ROLE_META: Record<MessageView['role'], { label: string; icon: typeof User 
   system: { label: '系统', icon: Clock },
 };
 
-export function MessageItem({ message }: { message: MessageView }) {
+export function MessageItem({
+  message,
+  onRollback,
+}: {
+  message: MessageView;
+  onRollback?: (checkpointId: string) => void;
+}) {
   const meta = ROLE_META[message.role];
   const Icon = meta.icon;
   const isUser = message.role === 'user';
@@ -48,6 +54,18 @@ export function MessageItem({ message }: { message: MessageView }) {
               <Send size={9} />
               飞书
             </span>
+          ) : null}
+          {message.checkpointId && onRollback ? (
+            <button
+              type="button"
+              className="chip inline-flex items-center gap-1"
+              style={{ color: 'var(--app-warn)' }}
+              title="查看本轮修改前的差异并回滚"
+              onClick={() => onRollback(message.checkpointId as string)}
+            >
+              <Camera size={9} />
+              回滚到此轮前
+            </button>
           ) : null}
         </div>
 

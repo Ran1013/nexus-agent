@@ -5,6 +5,8 @@ import { useAppStore } from '../store/appStore';
 import { Button, Field, Panel, Spinner, Toggle } from '../components/ui';
 import { WebToolsPanel } from './WebToolsPanel';
 import { FeishuChannelPanel } from './FeishuChannelPanel';
+import { SshProfilesPanel } from '../components/SshProfilesPanel';
+import { CheckpointSettingsCard } from '../components/CheckpointSettingsCard';
 
 const PRESETS: Array<{ value: PermissionPreset; label: string }> = [
   { value: 'read-only', label: '只读' },
@@ -218,6 +220,10 @@ export function SettingsView() {
             </Field>
           </div>
         </Panel>
+
+        <SshProfilesPanel />
+
+        <CheckpointSettingsCard />
 
         <WebToolsPanel />
 
