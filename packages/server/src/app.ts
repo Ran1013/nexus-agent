@@ -80,6 +80,30 @@ function maskRecord(record: Record<string, string>): Record<string, string> {
 }
 
 /**
+ * 构造 `Content-Disposition: attachment` 响应头（RFC 5987）。
+ *
+ * 安全红线：文档附件必须以附件形式下载，绝不允许浏览器内联渲染。
+ * 文件名同时给出 ASCII 兜底与 UTF-8 百分号编码，避免中文名乱码与头部注入。
+ */
+export function contentDispositionAttachment(filename: string): string {
+  const fallback = filename
+    .replace(/[^\x20-\x7E]/g, '_')
+    .replace(/["\\]/g, '_')
+    .slice(0, 120);
+  const encoded = encodeURIComponent(filename).replace(/['()*]/g, (char) =>
+    `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return `attachment; filename="${fallback || 'download'}"; filename*=UTF-8''${encoded}`;
+}
+
+/** 把查询参数安全地转成 number（缺省或非法返回 undefined）。 */
+function toOptionalNumber(value: string | undefined): number | undefined {
+  if (value === undefined || value.trim() === '') return undefined;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+/**
  * 把联网配置转换为对外视图：**绝不返回明文 apiKey**。
  *
  * 安全红线（P0-1）：`writeWebConfig` 返回的是含明文密钥的 `WebToolsConfig`，
@@ -511,11 +535,13 @@ export function createApp(options: AppOptions): Hono {
     return c.json({ ok: true });
   });
 
-  /* --------------------------- 图片附件 --------------------------- */
+  /* --------------------------- 附件（图片 + 文档） --------------------------- */
 
   /**
-   * 上传图片附件。
+   * 上传附件（图片或文档）。
    * 同时兼容 JSON（base64）与 multipart/form-data 两种请求格式。
+   *
+   * V6：文档走真实魔数校验与纯 TS 解析，伪装文件直接 400。
    */
   app.post('/api/attachments', async (c) => {
     const contentType = c.req.header('content-type') ?? '';
@@ -560,16 +586,59 @@ export function createApp(options: AppOptions): Hono {
   });
 
   /**
-   * 读取图片原始二进制。
+   * 读取附件原始二进制。
    * 安全红线：必须经过 Bearer 鉴权中间件；绝不把 token 拼进 URL Query。
+   *
+   * V6：文档附件强制 `Content-Disposition: attachment` + `X-Content-Type-Options: nosniff`，
+   * 杜绝浏览器内联渲染触发 XSS。
    */
   app.get('/api/attachments/:id', async (c) => {
     const ref = await host.attachmentStore.get(c.req.param('id'));
     const buffer = await host.attachmentStore.readBytes(ref.id);
-    return c.body(buffer as unknown as ArrayBuffer, 200, {
+    const headers: Record<string, string> = {
       'Content-Type': ref.mime,
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'private, max-age=86400',
+    };
+    if (ref.kind === 'document') {
+      headers['Content-Disposition'] = contentDispositionAttachment(ref.name);
+    }
+    return c.body(buffer as unknown as ArrayBuffer, 200, headers);
+  });
+
+  /**
+   * V6：读取文档附件的提取文本（分页 / 关键词检索）。
+   *
+   * 查询参数：`offset`、`limit`、`query`。
+   */
+  app.get('/api/attachments/:id/text', async (c) => {
+    const ref = await host.attachmentStore.get(c.req.param('id'));
+    if (ref.kind !== 'document') {
+      return c.json({ error: '该附件不是文档，没有可提取文本' }, 400);
+    }
+    const offset = toOptionalNumber(c.req.query('offset'));
+    const limit = toOptionalNumber(c.req.query('limit'));
+    const query = c.req.query('query')?.trim();
+    const result = await host.attachmentStore.readExtractedText(ref.id, {
+      ...(offset !== undefined ? { offset } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+      ...(query ? { query } : {}),
+    });
+    return c.json({
+      id: ref.id,
+      name: ref.name,
+      mime: ref.mime,
+      kind: ref.kind,
+      pageCount: ref.pageCount ?? null,
+      sheetCount: ref.sheetCount ?? null,
+      textChars: ref.textChars ?? result.totalChars,
+      extractionWarning: ref.extractionWarning ?? null,
+      content: result.content,
+      totalChars: result.totalChars,
+      offset: result.offset,
+      nextOffset: result.nextOffset,
+      hasMore: result.hasMore,
+      matches: result.matches ?? [],
     });
   });
 
