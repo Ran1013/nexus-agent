@@ -9,6 +9,7 @@ import { NexusClient } from './client.js';
 import { ensureDaemon, stopDaemon, readConnection, defaultStateRoot } from './daemonClient.js';
 import { runInteractive } from './tui.js';
 import { uploadLocalImages } from './images.js';
+import { uploadLocalFiles, MAX_ATTACHMENTS_PER_MESSAGE } from './files.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -108,87 +109,104 @@ async function main(): Promise<void> {
       (value: string, previous: string[]) => [...previous, value],
       [] as string[],
     )
-    .action(async (promptParts: string[], options: { image?: string[]; ssh?: string; cwd?: string }) => {
-      const client = await connect();
-      const session = await client.createSession({
-        mode: 'build',
-        workspacePath: options.ssh ? options.cwd : (options.cwd ?? process.cwd()),
-        title: options.ssh ? `SSH ${options.ssh}` : '单次执行',
-        environment: options.ssh ? { kind: 'ssh', profileId: options.ssh } : undefined,
-      });
+    .option(
+      '-f, --file <path>',
+      '附带一个本地文档（PDF / DOCX / XLSX / CSV / MD / TXT / JSON，可重复指定）',
+      (value: string, previous: string[]) => [...previous, value],
+      [] as string[],
+    )
+    .action(
+      async (
+        promptParts: string[],
+        options: { image?: string[]; file?: string[]; ssh?: string; cwd?: string },
+      ) => {
+        const client = await connect();
+        const session = await client.createSession({
+          mode: 'build',
+          workspacePath: options.ssh ? options.cwd : (options.cwd ?? process.cwd()),
+          title: options.ssh ? `SSH ${options.ssh}` : '单次执行',
+          environment: options.ssh ? { kind: 'ssh', profileId: options.ssh } : undefined,
+        });
 
-      // V3：先上传本地图片，拿到 attachmentIds 后连同文本一起提交
-      const attachmentIds = await uploadLocalImages(client, options.image ?? []);
-
-      const promptText = promptParts.join(' ');
-
-      // V5：斜杠命令（如 /budget、/budget +50k）不会触发模型流式输出，
-      // 必须单独走「提交 → 轮询会话视图 → 打印命令回复」的路径。
-      if (promptText.trim().startsWith('/')) {
-        await client.submit(session.sessionId, promptText, attachmentIds);
-        const deadline = Date.now() + 30_000;
-        for (;;) {
-          const view = await client.getSession(session.sessionId);
-          const last = view.messages[view.messages.length - 1];
-          if (last && last.role === 'assistant' && last.content.length > 0) {
-            console.log(last.content);
-            break;
-          }
-          if (Date.now() > deadline) {
-            console.log(chalk.yellow('命令执行超时，请稍后重试。'));
-            break;
-          }
-          await new Promise((resolve) => setTimeout(resolve, 200));
+        // V3 / V6：先上传本地图片与文档，拿到 attachmentIds 后连同文本一起提交
+        const imageIds = await uploadLocalImages(client, options.image ?? []);
+        const fileIds = await uploadLocalFiles(client, options.file ?? []);
+        if (imageIds.length + fileIds.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+          throw new Error(
+            `单条消息最多携带 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件（当前 ${imageIds.length + fileIds.length} 个）`,
+          );
         }
-        process.exit(0);
-      }
+        const attachmentIds = [...imageIds, ...fileIds];
 
-      const controller = new AbortController();
-      let failed = false;
-      let sawActivity = false;
+        const promptText = promptParts.join(' ');
 
-      const stream = (async (): Promise<void> => {
-        for await (const event of client.events(session.sessionId, controller.signal)) {
-          if (event['type'] === 'runtime/text-delta') {
-            process.stdout.write(String(event['delta'] ?? ''));
-          } else if (event['type'] === 'runtime/tool-progress' && event['phase'] === 'end') {
-            const duration = event['durationMs'] !== undefined ? `${(Number(event['durationMs']) / 1000).toFixed(1)}s` : '';
-            const failedTool = event['isError'] === true;
-            console.log(
-              chalk.dim(`\n⚙ ${String(event['name'])} (${duration}${failedTool ? ', 失败' : ''})`),
-            );
-            if (failedTool) failed = true;
-          } else if (event['type'] === 'runtime/session-state') {
-            const view = event['view'] as {
-              status?: string;
-              pendingApproval?: { approvalId: string; title: string } | null;
-            };
-            if (view.status === 'running') sawActivity = true;
-            // 轮次结束（会话回到空闲）时结束本次执行
-            if (sawActivity && view.status === 'idle') break;
-            if (view.pendingApproval) {
-              const decision = await select({
-                message: `需要批准：${view.pendingApproval.title}`,
-                options: [
-                  { value: 'allowed-once', label: '仅本次允许' },
-                  { value: 'rejected', label: '拒绝' },
-                ],
-              });
-              await client.decideApproval(
-                session.sessionId,
-                view.pendingApproval.approvalId,
-                decision as 'allowed-once' | 'rejected',
+        // V5：斜杠命令（如 /budget、/budget +50k）不会触发模型流式输出，
+        // 必须单独走「提交 → 轮询会话视图 → 打印命令回复」的路径。
+        if (promptText.trim().startsWith('/')) {
+          await client.submit(session.sessionId, promptText, attachmentIds);
+          const deadline = Date.now() + 30_000;
+          for (;;) {
+            const view = await client.getSession(session.sessionId);
+            const last = view.messages[view.messages.length - 1];
+            if (last && last.role === 'assistant' && last.content.length > 0) {
+              console.log(last.content);
+              break;
+            }
+            if (Date.now() > deadline) {
+              console.log(chalk.yellow('命令执行超时，请稍后重试。'));
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 200));
+          }
+          process.exit(0);
+        }
+
+        const controller = new AbortController();
+        let failed = false;
+        let sawActivity = false;
+
+        const stream = (async (): Promise<void> => {
+          for await (const event of client.events(session.sessionId, controller.signal)) {
+            if (event['type'] === 'runtime/text-delta') {
+              process.stdout.write(String(event['delta'] ?? ''));
+            } else if (event['type'] === 'runtime/tool-progress' && event['phase'] === 'end') {
+              const duration = event['durationMs'] !== undefined ? `${(Number(event['durationMs']) / 1000).toFixed(1)}s` : '';
+              const failedTool = event['isError'] === true;
+              console.log(
+                chalk.dim(`\n⚙ ${String(event['name'])} (${duration}${failedTool ? ', 失败' : ''})`),
               );
+              if (failedTool) failed = true;
+            } else if (event['type'] === 'runtime/session-state') {
+              const view = event['view'] as {
+                status?: string;
+                pendingApproval?: { approvalId: string; title: string } | null;
+              };
+              if (view.status === 'running') sawActivity = true;
+              // 轮次结束（会话回到空闲）时结束本次执行
+              if (sawActivity && view.status === 'idle') break;
+              if (view.pendingApproval) {
+                const decision = await select({
+                  message: `需要批准：${view.pendingApproval.title}`,
+                  options: [
+                    { value: 'allowed-once', label: '仅本次允许' },
+                    { value: 'rejected', label: '拒绝' },
+                  ],
+                });
+                await client.decideApproval(
+                  session.sessionId,
+                  view.pendingApproval.approvalId,
+                  decision as 'allowed-once' | 'rejected',
+                );
+              }
             }
           }
-        }
-      })();
+        })();
 
-      await client.submit(session.sessionId, promptParts.join(' '), attachmentIds);
-      await stream;
-      console.log('');
-      process.exit(failed ? 1 : 0);
-    });
+        await client.submit(session.sessionId, promptParts.join(' '), attachmentIds);
+        await stream;
+        console.log('');
+        process.exit(failed ? 1 : 0);
+      });
 
   program
     .command('web')
