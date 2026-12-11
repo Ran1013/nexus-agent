@@ -1,20 +1,45 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { CornerDownLeft, ImagePlus, Loader2, Square, Sparkles, Terminal, X } from 'lucide-react';
+import type { AttachmentRef } from '@nexus/protocol';
+import { CornerDownLeft, Loader2, Paperclip, Square, Sparkles, Terminal, X } from 'lucide-react';
 import { useAppStore } from '../store/appStore';
 import { cn } from '../lib/utils';
 import { api } from '../api';
+import { DocumentChip } from './DocumentChip';
 
-/** 单条消息最多携带的图片数量（与服务端一致）。 */
-const MAX_IMAGES = 4;
+/** 单条消息最多携带的附件数量（图片 + 文档，与服务端一致）。 */
+const MAX_ATTACHMENTS = 4;
 /** 单张图片上限 10 MB（与服务端一致）。 */
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+/** 单个文档上限 20 MB（与服务端一致）。 */
+const MAX_DOCUMENT_BYTES = 20 * 1024 * 1024;
 
-/** 待发送的图片（上传中 / 已上传）。 */
-interface PendingImage {
-  /** 本地预览用的 object URL。 */
+/** 文档扩展名 → MIME（浏览器给不出可靠类型时的兜底）。 */
+const DOCUMENT_MIME_BY_EXT: Record<string, string> = {
+  '.pdf': 'application/pdf',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.csv': 'text/csv',
+  '.md': 'text/markdown',
+  '.markdown': 'text/markdown',
+  '.txt': 'text/plain',
+  '.json': 'application/json',
+};
+
+/** 按文件名推断文档 MIME。 */
+export function guessDocumentMime(name: string): string {
+  const lower = name.toLowerCase();
+  const dot = lower.lastIndexOf('.');
+  if (dot < 0) return 'text/plain';
+  return DOCUMENT_MIME_BY_EXT[lower.slice(dot)] ?? 'text/plain';
+}
+
+/** 待发送的附件（图片 / 文档，图片带本地预览）。 */
+interface PendingAttachment {
+  /** 本地预览用的 object URL（仅图片）。 */
   previewUrl: string;
   name: string;
-  mime: string;
+  mime: AttachmentRef['mime'];
+  kind: 'image' | 'document';
   /** 上传成功后得到的附件 id。 */
   attachmentId?: string;
   uploading: boolean;
@@ -50,7 +75,7 @@ export function Composer() {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [pending, setPending] = useState<PendingImage[]>([]);
+  const [pending, setPending] = useState<PendingAttachment[]>([]);
   const [dragOver, setDragOver] = useState(false);
 
   const running = view?.status === 'running';
@@ -118,32 +143,35 @@ export function Composer() {
         {
           previewUrl: '',
           name: file.name,
-          mime: file.type,
+          mime: file.type as AttachmentRef['mime'],
+          kind: 'image',
           uploading: false,
           error: `图片超过 10 MB 上限（${(file.size / 1024 / 1024).toFixed(1)} MB）`,
         },
       ]);
       return;
     }
-    if (pending.length >= MAX_IMAGES) {
+    if (pending.length >= MAX_ATTACHMENTS) {
       setPending((prev) => [
         ...prev,
         {
           previewUrl: '',
           name: file.name,
-          mime: file.type,
+          mime: file.type as AttachmentRef['mime'],
+          kind: 'image',
           uploading: false,
-          error: `单条消息最多携带 ${MAX_IMAGES} 张图片`,
+          error: `单条消息最多携带 ${MAX_ATTACHMENTS} 个附件`,
         },
       ]);
       return;
     }
 
     const previewUrl = URL.createObjectURL(file);
-    const entry: PendingImage = {
+    const entry: PendingAttachment = {
       previewUrl,
       name: file.name,
-      mime: file.type,
+      mime: file.type as AttachmentRef['mime'],
+      kind: 'image',
       uploading: true,
     };
     setPending((prev) => [...prev, entry]);
@@ -163,6 +191,74 @@ export function Composer() {
         ),
       );
     }
+  };
+
+  /**
+   * V6：上传一个文档附件（PDF / DOCX / XLSX / CSV / MD / TXT / JSON）。
+   * 本地先校验大小，最终格式由服务端魔数校验决定。
+   */
+  const uploadDocument = async (file: File): Promise<void> => {
+    const mime = (file.type || guessDocumentMime(file.name)) as AttachmentRef['mime'];
+    if (file.size > MAX_DOCUMENT_BYTES) {
+      setPending((prev) => [
+        ...prev,
+        {
+          previewUrl: '',
+          name: file.name,
+          mime,
+          kind: 'document',
+          uploading: false,
+          error: `文档超过 20 MB 上限（${(file.size / 1024 / 1024).toFixed(1)} MB）`,
+        },
+      ]);
+      return;
+    }
+    if (pending.length >= MAX_ATTACHMENTS) {
+      setPending((prev) => [
+        ...prev,
+        {
+          previewUrl: '',
+          name: file.name,
+          mime,
+          kind: 'document',
+          uploading: false,
+          error: `单条消息最多携带 ${MAX_ATTACHMENTS} 个附件`,
+        },
+      ]);
+      return;
+    }
+    const entry: PendingAttachment = {
+      previewUrl: '',
+      name: file.name,
+      mime,
+      kind: 'document',
+      uploading: true,
+    };
+    setPending((prev) => [...prev, entry]);
+    try {
+      const base64 = await fileToBase64(file);
+      const ref = await api.uploadAttachment({ name: file.name, mime, base64 });
+      setPending((prev) =>
+        prev.map((p) =>
+          p === entry ? { ...p, uploading: false, attachmentId: ref.id } : p,
+        ),
+      );
+    } catch (err) {
+      setPending((prev) =>
+        prev.map((p) =>
+          p === entry ? { ...p, uploading: false, error: (err as Error).message } : p,
+        ),
+      );
+    }
+  };
+
+  /** 按类型分流上传（图片走图片链路，其余走文档链路）。 */
+  const uploadFile = async (file: File): Promise<void> => {
+    if (file.type.startsWith('image/')) {
+      await uploadImage(file);
+      return;
+    }
+    await uploadDocument(file);
   };
 
   /** 从剪贴板事件里挑出图片文件。 */
@@ -237,44 +333,74 @@ export function Composer() {
         event.preventDefault();
         setDragOver(false);
         for (const file of Array.from(event.dataTransfer.files)) {
-          void uploadImage(file);
+          void uploadFile(file);
         }
       }}
     >
       {pending.length > 0 ? (
         <div className="mb-2 flex flex-wrap gap-2">
-          {pending.map((item, index) => (
-            <div
-              key={`${item.name}-${index}`}
-              className="relative h-16 w-16 overflow-hidden rounded-lg border"
-              style={{ borderColor: 'var(--app-border)' }}
-              title={item.error ?? item.name}
-            >
-              {item.previewUrl ? (
-                <img src={item.previewUrl} alt={item.name} className="h-full w-full object-cover" />
-              ) : (
-                <div
-                  className="flex h-full w-full items-center justify-center text-[10px] muted"
-                  style={{ background: 'var(--app-panel-2)' }}
+          {pending.map((item, index) =>
+            item.kind === 'document' ? (
+              <div key={`${item.name}-${index}`} className="relative">
+                <DocumentChip
+                  attachment={{
+                    id: item.attachmentId ?? `pending-${index}`,
+                    name: item.name,
+                    mime: item.mime,
+                    kind: 'document',
+                    size: 0,
+                    sha256: '',
+                    createdAt: '',
+                    relPath: '',
+                  }}
+                />
+                {item.uploading ? (
+                  <span className="absolute inset-0 flex items-center justify-center rounded-lg bg-black/40">
+                    <Loader2 size={14} className="animate-spin text-white" />
+                  </span>
+                ) : null}
+                <button
+                  type="button"
+                  className="absolute right-0.5 top-0.5 rounded-full bg-black/60 p-0.5 text-white"
+                  onClick={() => removePending(index)}
+                  aria-label={`移除 ${item.name}`}
                 >
-                  {item.error ? '失败' : ''}
-                </div>
-              )}
-              {item.uploading ? (
-                <span className="absolute inset-0 flex items-center justify-center bg-black/40">
-                  <Loader2 size={14} className="animate-spin text-white" />
-                </span>
-              ) : null}
-              <button
-                type="button"
-                className="absolute right-0.5 top-0.5 rounded-full bg-black/60 p-0.5 text-white"
-                onClick={() => removePending(index)}
-                aria-label={`移除 ${item.name}`}
+                  <X size={11} />
+                </button>
+              </div>
+            ) : (
+              <div
+                key={`${item.name}-${index}`}
+                className="relative h-16 w-16 overflow-hidden rounded-lg border"
+                style={{ borderColor: 'var(--app-border)' }}
+                title={item.error ?? item.name}
               >
-                <X size={11} />
-              </button>
-            </div>
-          ))}
+                {item.previewUrl ? (
+                  <img src={item.previewUrl} alt={item.name} className="h-full w-full object-cover" />
+                ) : (
+                  <div
+                    className="flex h-full w-full items-center justify-center text-[10px] muted"
+                    style={{ background: 'var(--app-panel-2)' }}
+                  >
+                    {item.error ? '失败' : ''}
+                  </div>
+                )}
+                {item.uploading ? (
+                  <span className="absolute inset-0 flex items-center justify-center bg-black/40">
+                    <Loader2 size={14} className="animate-spin text-white" />
+                  </span>
+                ) : null}
+                <button
+                  type="button"
+                  className="absolute right-0.5 top-0.5 rounded-full bg-black/60 p-0.5 text-white"
+                  onClick={() => removePending(index)}
+                  aria-label={`移除 ${item.name}`}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            ),
+          )}
         </div>
       ) : null}
 
@@ -317,12 +443,12 @@ export function Composer() {
         <input
           ref={fileInputRef}
           type="file"
-          accept="image/png,image/jpeg,image/webp,image/gif"
+          accept="image/png,image/jpeg,image/webp,image/gif,.pdf,.docx,.xlsx,.csv,.md,.markdown,.txt,.json,application/pdf,application/json,text/csv,text/markdown,text/plain"
           multiple
           className="hidden"
           onChange={(event) => {
             for (const file of Array.from(event.target.files ?? [])) {
-              void uploadImage(file);
+              void uploadFile(file);
             }
             event.target.value = '';
           }}
@@ -330,11 +456,11 @@ export function Composer() {
         <button
           type="button"
           className="btn shrink-0"
-          disabled={disabled || pending.length >= MAX_IMAGES}
-          title="添加图片（也可直接粘贴或拖拽）"
+          disabled={disabled || pending.length >= MAX_ATTACHMENTS}
+          title="添加图片或文档（也可直接拖拽）"
           onClick={() => fileInputRef.current?.click()}
         >
-          <ImagePlus size={13} />
+          <Paperclip size={13} />
         </button>
         <textarea
           ref={textareaRef}

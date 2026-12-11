@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createDecipheriv } from 'node:crypto';
+import zlib from 'node:zlib';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-verify-'));
@@ -2153,6 +2154,464 @@ function makeV5Provider(script) {
 
 fs.rmSync(v5StateRoot, { recursive: true, force: true });
 fs.rmSync(v5Workspace, { recursive: true, force: true });
+
+// ============================ V6：文档附件闭环 ============================
+const v6StateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v6-verify-state-'));
+const v6Workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v6-verify-ws-'));
+
+/** CRC-32（IEEE），让自检构造的 ZIP 与真实包同构。 */
+const v6CrcTable = (() => {
+  const table = new Int32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c;
+  }
+  return table;
+})();
+
+function v6Crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) c = v6CrcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+/** 构造真实结构的 ZIP（Local Header + 中央目录 + EOCD）。 */
+function v6Zip(entries, { deflate = false } = {}) {
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, 'utf8');
+    const raw = Buffer.isBuffer(entry.content) ? entry.content : Buffer.from(entry.content, 'utf8');
+    const method = deflate ? 8 : 0;
+    const data = deflate ? zlib.deflateRawSync(raw) : raw;
+    const crc = v6Crc32(raw);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(method, 8);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(raw.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    locals.push(local, nameBuf, data);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(method, 10);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(data.length, 20);
+    central.writeUInt32LE(raw.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(offset, 42);
+    centrals.push(central, nameBuf);
+    offset += local.length + nameBuf.length + data.length;
+  }
+  const centralBuf = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, centralBuf, eocd]);
+}
+
+/** 构造真实 PDF（`%PDF-` 魔数 + FlateDecode 内容流 + UTF-16BE 文本）。 */
+function v6Pdf(lines) {
+  const content = ['BT', '/F1 12 Tf', '72 720 Td', ...lines.map((l) => `<${v6Utf16Hex(l)}> Tj`), 'ET'].join('\n');
+  const contentBuf = Buffer.from(`${content}\n`, 'latin1');
+  const stream = zlib.deflateSync(contentBuf);
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>',
+    `<< /Length ${stream.length} /Filter /FlateDecode >>`,
+  ];
+  let pdf = '%PDF-1.4\n';
+  const offsets = [];
+  objects.forEach((body, index) => {
+    offsets.push(pdf.length);
+    pdf += `${index + 1} 0 obj\n${body}\n`;
+    if (index === 3) {
+      pdf += `stream\n${stream.toString('latin1')}\nendstream\nendobj\n`;
+    } else {
+      pdf += 'endobj\n';
+    }
+  });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const item of offsets) pdf += `${String(item).padStart(10, '0')} 00000 n \n`;
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(pdf, 'latin1');
+}
+
+/** 文本 → UTF-16BE 十六进制串（带 BOM）。 */
+function v6Utf16Hex(text) {
+  const buf = Buffer.from(`\uFEFF${text}`, 'utf16le');
+  const swapped = Buffer.from(buf);
+  swapped.swap16();
+  return swapped.toString('hex').toUpperCase();
+}
+
+/** 构造 DOCX（word/document.xml）。 */
+function v6Docx(paragraphs, table) {
+  const esc = (t) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const body = paragraphs.map((p) => `<w:p><w:r><w:t>${esc(p)}</w:t></w:r></w:p>`).join('');
+  const rows = table
+    .map((row) => `<w:tr>${row.map((c) => `<w:tc><w:p><w:r><w:t>${esc(c)}</w:t></w:r></w:p></w:tc>`).join('')}</w:tr>`)
+    .join('');
+  const xml =
+    '<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' +
+    `<w:body>${body}<w:tbl>${rows}</w:tbl></w:body></w:document>`;
+  return v6Zip([{ name: 'word/document.xml', content: xml }], { deflate: true });
+}
+
+/** 构造 XLSX（工作簿 + 共享字符串 + 工作表）。 */
+function v6Xlsx(sheets) {
+  const esc = (t) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const shared = [];
+  const index = new Map();
+  const intern = (value) => {
+    if (index.has(value)) return index.get(value);
+    const i = shared.length;
+    shared.push(value);
+    index.set(value, i);
+    return i;
+  };
+  const sheetXmls = sheets.map((sheet, sheetIndex) => {
+    const rows = sheet.rows
+      .map((row, rowIndex) => {
+        const cells = row
+          .map((value, colIndex) => {
+            const ref = `${String.fromCharCode(65 + colIndex)}${rowIndex + 1}`;
+            return /^-?\d+(\.\d+)?$/.test(value)
+              ? `<c r="${ref}"><v>${value}</v></c>`
+              : `<c r="${ref}" t="s"><v>${intern(value)}</v></c>`;
+          })
+          .join('');
+        return `<row r="${rowIndex + 1}">${cells}</row>`;
+      })
+      .join('');
+    return {
+      name: `xl/worksheets/sheet${sheetIndex + 1}.xml`,
+      content: `<?xml version="1.0"?><worksheet><sheetData>${rows}</sheetData></worksheet>`,
+    };
+  });
+  const workbook =
+    '<?xml version="1.0"?><workbook><sheets>' +
+    sheets.map((s, i) => `<sheet name="${esc(s.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('') +
+    '</sheets></workbook>';
+  const sst =
+    `<?xml version="1.0"?><sst count="${shared.length}">` +
+    shared.map((v) => `<si><t>${esc(v)}</t></si>`).join('') +
+    '</sst>';
+  return v6Zip(
+    [
+      { name: 'xl/workbook.xml', content: workbook },
+      { name: 'xl/sharedStrings.xml', content: sst },
+      ...sheetXmls.map((s) => ({ name: s.name, content: s.content })),
+    ],
+    { deflate: true },
+  );
+}
+
+// V6-1：PDF / DOCX / XLSX 提取文本（纯 TS 解析器）
+{
+  const pdf = core.extractDocument(v6Pdf(['营收同比增长 12%']), { name: 'report.pdf' });
+  check(
+    'V6 PDF 提取文本正确（真实魔数 + FlateDecode 流）',
+    pdf.mime === 'application/pdf' && pdf.text.includes('营收同比增长 12%') && pdf.pageCount >= 1,
+    `text=${pdf.text.slice(0, 30)}`,
+  );
+
+  const docx = core.extractDocument(v6Docx(['项目周报'], [['模块', '进度'], ['后端', '80%']]), {
+    name: 'weekly.docx',
+  });
+  check(
+    'V6 DOCX 段落与表格提取正确',
+    docx.text.includes('项目周报') && docx.text.includes('模块 | 进度') && docx.text.includes('后端 | 80%'),
+  );
+
+  const xlsx = core.extractDocument(
+    v6Xlsx([
+      { name: '数据表', rows: [['水果', '数量'], ['苹果', '3']] },
+      { name: '第二表', rows: [['备注'], ['测试']] },
+    ]),
+    { name: 'book.xlsx' },
+  );
+  check(
+    'V6 XLSX 共享字符串与多 Sheet 提取正确',
+    xlsx.sheetCount === 2 && xlsx.text.includes('## Sheet: 数据表') && xlsx.text.includes('苹果'),
+    `sheetCount=${xlsx.sheetCount}`,
+  );
+}
+
+// V6-2：伪装文档被真实魔数校验拦截
+{
+  const cases = [
+    ['fake.pdf', 'application/pdf', /PDF/],
+    ['fake.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', /DOCX/],
+  ];
+  let allBlocked = true;
+  for (const [name, mime, pattern] of cases) {
+    try {
+      core.extractDocument(Buffer.from('我其实不是文档', 'utf8'), { name, mime });
+      allBlocked = false;
+    } catch (err) {
+      if (!pattern.test(err.message)) allBlocked = false;
+    }
+  }
+  // 伪装成纯文本的二进制同样被拒
+  try {
+    core.extractDocument(Buffer.concat([Buffer.from('MZ'), Buffer.alloc(8, 0)]), { name: 'fake.txt' });
+    allBlocked = false;
+  } catch {
+    /* 预期拦截 */
+  }
+  check('V6 伪装文档（.pdf / .docx / .txt）被魔数校验拦截', allBlocked);
+}
+
+// V6-3：ZIP 炸弹与路径穿越拦截
+{
+  let bombBlocked = false;
+  try {
+    core.readZip(v6Zip([{ name: 'bomb.bin', content: 'A'.repeat(200 * 1024) }], { deflate: true }), {
+      maxTotalUncompressedBytes: 64 * 1024,
+    });
+  } catch {
+    bombBlocked = true;
+  }
+  let traversalBlocked = false;
+  try {
+    core.readZip(v6Zip([{ name: '../evil.txt', content: 'pwned' }]));
+  } catch {
+    traversalBlocked = true;
+  }
+  let absoluteBlocked = false;
+  try {
+    core.readZip(v6Zip([{ name: '/etc/passwd', content: 'root' }]));
+  } catch {
+    absoluteBlocked = true;
+  }
+  check(
+    'V6 ZIP 炸弹（总解压上限）与 .. / 绝对路径穿越被拦截',
+    bombBlocked && traversalBlocked && absoluteBlocked,
+    `bomb=${bombBlocked} traversal=${traversalBlocked} absolute=${absoluteBlocked}`,
+  );
+}
+
+// V6-4：文档落盘权限 0600 且受 PathFence 保护
+{
+  const store = new core.AttachmentStore({ rootDir: path.join(v6StateRoot, 'attachments') });
+  const ref = await store.save({ raw: v6Pdf(['落地检查']), name: 'land.pdf' });
+  const textPath = path.join(v6StateRoot, 'attachments', ref.extractedTextRelPath);
+  const mode = fs.statSync(textPath).mode & 0o777;
+  const fence = new core.PathFence({ stateRoot: v6StateRoot, workspaceRoot: v6Workspace });
+  check(
+    'V6 提取文本 .txt 权限 0600 且受 PathFence 保护',
+    mode === 0o600 &&
+      fence.isProtected(textPath) &&
+      fence.checkRead(textPath, 'danger-full-access').kind === 'deny',
+    `mode=${mode.toString(8)}`,
+  );
+}
+
+// V6-5：纯文本模型直读文档不被非视觉拦截
+{
+  const requests = [];
+  const provider = {
+    id: 'v6-mock',
+    async *streamChat(req, signal) {
+      requests.push(req);
+      yield { type: 'text', text: '已读完' };
+      yield { type: 'done', stopReason: 'stop' };
+    },
+  };
+  const host = await core.HarnessHost.create({
+    stateRoot: v6StateRoot,
+    workspaceRoot: v6Workspace,
+    providerFactory: () => provider,
+  });
+  host.config.writeProvider({
+    id: 'v6',
+    name: 'V6',
+    protocol: 'openai',
+    baseUrl: 'http://127.0.0.1:0/v1',
+    headers: {},
+    models: [{ id: 'v6-model' }],
+    enabled: true,
+  });
+  host.config.writeSettings({
+    defaultProviderId: 'v6',
+    defaultModelId: 'v6-model',
+    defaultPermissionPreset: 'workspace-write',
+    defaultMaxRounds: 5,
+  });
+
+  const shortRef = await host.attachmentStore.save({
+    raw: Buffer.from('季度复盘：营收同比增长 12%。', 'utf8'),
+    name: 'short.md',
+  });
+  const session = await host.createSession({ mode: 'chat', workspacePath: v6Workspace });
+  await host.submit(session.id, '读一下', { attachmentIds: [shortRef.id] });
+  for (let i = 0; i < 60; i += 1) {
+    if (requests.length >= 1) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  const userContent = String(requests[0]?.messages?.find((m) => m.role === 'user')?.content ?? '');
+  check(
+    'V6 纯文本模型直读文档不被非视觉拦截（正文注入上下文）',
+    requests.length >= 1 &&
+      userContent.includes('<nexus_attachment') &&
+      userContent.includes('季度复盘：营收同比增长 12%。'),
+    `requests=${requests.length}`,
+  );
+}
+
+// V6-6：长文档只给预览 + read_attachment 分页读取
+{
+  const requests = [];
+  let docId = '';
+  const provider = {
+    id: 'v6-long',
+    async *streamChat(req, signal) {
+      requests.push(req);
+      if (requests.length === 1) {
+        yield {
+          type: 'tool_call',
+          id: 'call_read',
+          name: 'read_attachment',
+          args: { attachmentId: docId, offset: 2000, limit: 40 },
+        };
+        yield { type: 'done', stopReason: 'tool_use' };
+        return;
+      }
+      yield { type: 'text', text: '已读完' };
+      yield { type: 'done', stopReason: 'stop' };
+    },
+  };
+  const host = await core.HarnessHost.create({
+    stateRoot: v6StateRoot,
+    workspaceRoot: v6Workspace,
+    providerFactory: () => provider,
+  });
+  host.config.writeProvider({
+    id: 'v6',
+    name: 'V6',
+    protocol: 'openai',
+    baseUrl: 'http://127.0.0.1:0/v1',
+    headers: {},
+    models: [{ id: 'v6-model' }],
+    enabled: true,
+  });
+  host.config.writeSettings({
+    defaultProviderId: 'v6',
+    defaultModelId: 'v6-model',
+    defaultPermissionPreset: 'workspace-write',
+    defaultMaxRounds: 5,
+  });
+
+  const longBody = Array.from({ length: 4000 }, (_, i) => `第 ${i + 1} 行内容`).join('\n');
+  const longRef = await host.attachmentStore.save({
+    raw: Buffer.from(longBody, 'utf8'),
+    name: 'long.txt',
+  });
+  docId = longRef.id;
+  const session = await host.createSession({ mode: 'chat', workspacePath: v6Workspace });
+  await host.submit(session.id, '读全文', { attachmentIds: [longRef.id] });
+  for (let i = 0; i < 80; i += 1) {
+    if (requests.length >= 2) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+
+  const userContent = String(requests[0]?.messages?.find((m) => m.role === 'user')?.content ?? '');
+  const toolResults = session.events.filter((e) => e.type === 'tool/result');
+  const toolText = toolResults.length > 0 ? String(toolResults[0].content) : '';
+  check(
+    'V6 长文档只注入 2,000 字预览并给出 read_attachment 引导',
+    userContent.includes('【前 2000 字符预览】') && userContent.includes('read_attachment(attachmentId='),
+  );
+  check(
+    'V6 read_attachment 按 offset 分页读到后续内容',
+    toolResults.length > 0 && toolText.includes('片段 2000-') && toolText.includes('nextOffset'),
+    `toolResults=${toolResults.length}`,
+  );
+}
+
+// V6-6：文档下载防 XSS 响应头 + /text 接口（走真实守护进程 HTTP）
+{
+  const uploadRes = await fetch(`${base}/api/attachments`, {
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name: 'verify.md',
+      mime: 'text/markdown',
+      base64: Buffer.from('# 自检标题\n\n自检正文', 'utf8').toString('base64'),
+    }),
+  });
+  const ref = await uploadRes.json();
+  const download = await fetch(`${base}/api/attachments/${ref.id}`, { headers: auth });
+  const disposition = download.headers.get('content-disposition') ?? '';
+  check(
+    'V6 文档下载带 Content-Disposition: attachment 与 nosniff（防 XSS）',
+    download.status === 200 &&
+      download.headers.get('x-content-type-options') === 'nosniff' &&
+      disposition.includes('attachment'),
+    `disposition=${disposition.slice(0, 40)}`,
+  );
+
+  const textRes = await fetch(`${base}/api/attachments/${ref.id}/text`, { headers: auth });
+  const textBody = await textRes.json();
+  const pageRes = await fetch(`${base}/api/attachments/${ref.id}/text?offset=0&limit=8`, {
+    headers: auth,
+  });
+  const pageBody = await pageRes.json();
+  check(
+    'V6 /api/attachments/:id/text 返回提取文本与分页信息',
+    textRes.status === 200 &&
+      textBody.kind === 'document' &&
+      String(textBody.content).includes('自检正文') &&
+      textBody.totalChars > 0 &&
+      pageRes.status === 200 &&
+      pageBody.offset === 0 &&
+      pageBody.nextOffset === 8 &&
+      pageBody.hasMore === true,
+    `totalChars=${textBody.totalChars} nextOffset=${pageBody.nextOffset}`,
+  );
+
+  const fakeRes = await fetch(`${base}/api/attachments`, {
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name: 'fake.pdf',
+      mime: 'application/pdf',
+      base64: Buffer.from('我其实不是 PDF', 'utf8').toString('base64'),
+    }),
+  });
+  check('V6 伪装文档经 HTTP 上传被 400 拦截', fakeRes.status === 400, `status=${fakeRes.status}`);
+}
+
+// V6-7：全仓零重型解析依赖
+{
+  const pkgFiles = [
+    path.join(root, 'package.json'),
+    path.join(root, 'packages', 'core', 'package.json'),
+    path.join(root, 'packages', 'server', 'package.json'),
+    path.join(root, 'apps', 'web', 'package.json'),
+    path.join(root, 'apps', 'cli', 'package.json'),
+  ];
+  const all = pkgFiles.map((f) => fs.readFileSync(f, 'utf8')).join('\n');
+  const forbidden = ['pdf-parse', 'pdfjs-dist', 'canvas', 'sharp', 'mammoth', 'xlsx', 'node-pty'];
+  const hits = forbidden.filter((name) => all.includes(`"${name}"`));
+  check('V6 零原生 C++ / 零重型解析依赖（PDF/DOCX/XLSX 全靠纯 TS + zlib）', hits.length === 0, `命中=${hits.join(',') || '无'}`);
+}
+
+fs.rmSync(v6StateRoot, { recursive: true, force: true });
+fs.rmSync(v6Workspace, { recursive: true, force: true });
+
 
 // 5. 停止守护进程
 child.kill('SIGTERM');

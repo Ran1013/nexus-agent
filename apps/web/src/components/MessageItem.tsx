@@ -1,4 +1,4 @@
-import type { MessageView } from '@nexus/protocol';
+import type { AttachmentRef, MessageView } from '@nexus/protocol';
 import { Bot, Camera, Clock, Send, User } from 'lucide-react';
 import { useState } from 'react';
 import { formatClock } from '../lib/utils';
@@ -6,6 +6,8 @@ import { Markdown } from './Markdown';
 import { ReasoningBlock } from './ReasoningBlock';
 import { ToolStepsCard } from './ToolStepsCard';
 import { AttachmentImage, ImagePreview } from './AttachmentImage';
+import { DocumentChip } from './DocumentChip';
+import { AttachmentPreviewModal } from './AttachmentPreviewModal';
 
 const ROLE_META: Record<MessageView['role'], { label: string; icon: typeof User }> = {
   user: { label: '你', icon: User },
@@ -24,7 +26,11 @@ export function MessageItem({
   const Icon = meta.icon;
   const isUser = message.role === 'user';
   const [preview, setPreview] = useState<{ url: string; name: string } | null>(null);
+  const [docPreview, setDocPreview] = useState<AttachmentRef | null>(null);
   const attachments = message.attachments ?? [];
+  // 历史 V3 附件没有 kind 字段，一律按图片处理（100% 兼容）
+  const imageAttachments = attachments.filter((a) => (a.kind ?? 'image') !== 'document');
+  const documentAttachments = attachments.filter((a) => a.kind === 'document');
 
   return (
     <article className="flex gap-3 px-4 py-3">
@@ -78,12 +84,19 @@ export function MessageItem({
         >
           {attachments.length > 0 ? (
             <div className="mb-2 flex flex-wrap gap-2">
-              {attachments.map((attachment) => (
+              {imageAttachments.map((attachment) => (
                 <AttachmentImage
                   key={attachment.id}
                   id={attachment.id}
                   name={attachment.name}
                   onPreview={(url, name) => setPreview({ url, name })}
+                />
+              ))}
+              {documentAttachments.map((attachment) => (
+                <DocumentChip
+                  key={attachment.id}
+                  attachment={attachment}
+                  onPreview={(doc) => setDocPreview(doc)}
                 />
               ))}
             </div>
@@ -103,6 +116,12 @@ export function MessageItem({
           url={preview.url}
           name={preview.name}
           onClose={() => setPreview(null)}
+        />
+      ) : null}
+      {docPreview ? (
+        <AttachmentPreviewModal
+          attachment={docPreview}
+          onClose={() => setDocPreview(null)}
         />
       ) : null}
     </article>

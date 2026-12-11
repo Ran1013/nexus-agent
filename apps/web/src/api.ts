@@ -34,6 +34,24 @@ export interface MemoryOverview {
   knownProjects: { projectHash: string; workspaceRoot: string; updatedAt: string | null }[];
 }
 
+/** V6：文档附件提取文本视图（与 `GET /api/attachments/:id/text` 对齐）。 */
+export interface AttachmentTextView {
+  id: string;
+  name: string;
+  mime: string;
+  kind: string;
+  pageCount: number | null;
+  sheetCount: number | null;
+  textChars: number;
+  extractionWarning: string | null;
+  content: string;
+  totalChars: number;
+  offset: number;
+  nextOffset: number | null;
+  hasMore: boolean;
+  matches: { line: number; text: string }[];
+}
+
 /** 通道运行态（与内核 ChannelStatusSnapshot 对齐）。 */
 export interface ChannelStatusSnapshot {
   id: string;
@@ -370,6 +388,22 @@ export const api = {
     });
     if (!res.ok) throw new ApiError(`图片读取失败：HTTP ${res.status}`, res.status);
     return await res.blob();
+  },
+
+  /**
+   * V6：读取文档附件的提取文本（分页 / 关键词检索）。
+   * 必须带 Bearer 鉴权（绝不把 token 拼进 URL Query）。
+   */
+  fetchAttachmentText: async (id: string, offset?: number): Promise<AttachmentTextView> => {
+    const params = new URLSearchParams();
+    if (offset !== undefined) params.set('offset', String(offset));
+    const query = params.toString();
+    const res = await fetch(
+      `/api/attachments/${encodeURIComponent(id)}/text${query ? `?${query}` : ''}`,
+      { headers: authHeaders() },
+    );
+    if (!res.ok) throw new ApiError(`提取文本读取失败：HTTP ${res.status}`, res.status);
+    return (await res.json()) as AttachmentTextView;
   },
 
   getWebTools: () => request<WebToolsConfigView>('/api/web-tools'),
