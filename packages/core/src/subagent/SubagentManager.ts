@@ -6,6 +6,8 @@ import { ApprovalService } from '../approval/ApprovalService.js';
 import { QuestionService } from '../approval/QuestionService.js';
 import { PathFence } from '../sandbox/PathFence.js';
 import { LocalExecutionEnvironment } from '../env/LocalExecutionEnvironment.js';
+import type { ExecutionEnvironment } from '../env/types.js';
+import { knownRemoteHomeOf, resolveEffectiveWorkspaceRoot } from '../env/types.js';
 import { AgentLoop } from '../loop/AgentLoop.js';
 import { SystemPromptAssembler, type SkillCatalogEntry } from '../loop/SystemPromptAssembler.js';
 import { JsonlSessionLog } from '../session/JsonlSessionLog.js';
@@ -55,6 +57,11 @@ export interface SubagentManagerOptions {
   plugins?: PluginRegistry;
   maxDepth?: number;
   maxConcurrency?: number;
+  /**
+   * V4：子 Agent 的执行环境工厂（继承父会话环境）。
+   * 远程 SSH 会话下必须复用同一套 SSH 环境，绝不能退回本地环境。
+   */
+  createEnvironment?: (parent: Session, overrideRoot?: string) => ExecutionEnvironment;
 }
 
 /** 子 Agent 一律屏蔽的交互 / 顶层专属工具。 */
@@ -120,12 +127,19 @@ export class SubagentManager {
     depth: number,
   ): Promise<SubagentResult> {
     const subSessionId = randomUUID();
-    const mode = task.mode ?? 'read-only';
+    const requestedMode = task.mode ?? 'read-only';
     const childDepth = depth + 1;
 
     let worktreePath: string | undefined;
     try {
-      if (mode === 'worktree') {
+      // 远程 SSH 会话：worktree 依赖本地 Git，绝不拿远端路径调本地 git。
+      // 自动安全降级为 read-only 子代理。
+      const effectiveMode: SubagentMode =
+        requestedMode === 'worktree' && parent.environment.kind === 'ssh'
+          ? 'read-only'
+          : requestedMode;
+      const mode = effectiveMode;
+      if (effectiveMode === 'worktree') {
         worktreePath = await this.createWorktree(parent.workspaceRoot);
         if (!worktreePath) {
           return {
@@ -198,11 +212,16 @@ export class SubagentManager {
       // 子 Agent 审批策略固定 never
       const approval = new ApprovalService({ policy: 'never' });
       const questions = new QuestionService({ timeoutMs: 60_000 });
+      // V4：子 Agent 继承父会话的执行环境；远程会话沿用 POSIX 围栏。
+      const env = this.options.createEnvironment
+        ? this.options.createEnvironment(parent, workspaceRoot)
+        : new LocalExecutionEnvironment({ workspaceRoot });
       const fence = new PathFence({
         stateRoot: this.options.stateRoot,
-        workspaceRoot,
+        workspaceRoot: await resolveEffectiveWorkspaceRoot(env),
+        remote: env.kind !== 'local',
+        remoteHome: knownRemoteHomeOf(env),
       });
-      const env = new LocalExecutionEnvironment({ workspaceRoot });
 
       // 子 Agent 一律屏蔽交互 / 顶层专属工具；达到深度上限时再屏蔽 spawn_subagent
       const excluded = new Set<string>();
@@ -230,9 +249,14 @@ export class SubagentManager {
         depth: childDepth,
         subagents: this,
         plugins: this.options.plugins,
+        seatbeltAvailable: env.kind === 'local',
       });
 
-      const prompt = `你是主 Agent 的子 Agent，职责：${task.role}\n\n任务：\n${task.prompt}\n\n请完成该任务并给出结构化结论摘要。`;
+      const remoteNotice =
+        requestedMode === 'worktree' && effectiveMode === 'read-only'
+          ? '\n\n[说明] 远程 SSH 会话暂不支持本地 Git worktree，已按只读子代理执行。'
+          : '';
+      const prompt = `你是主 Agent 的子 Agent，职责：${task.role}\n\n任务：\n${task.prompt}${remoteNotice}\n\n请完成该任务并给出结构化结论摘要。`;
       const outcome = await loop.runTurn(prompt, 'user');
 
       const lastAssistant = [...child.events]

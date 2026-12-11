@@ -46,6 +46,8 @@ export interface AgentLoopOptions {
   supportsVision?: boolean;
   /** V3：当前会话模型 id（用于非视觉拦截提示）。 */
   providerId?: string;
+  /** V4：零侵入快照管理器。 */
+  checkpoints?: import('../checkpoints/CheckpointManager.js').CheckpointManager;
 }
 
 export interface TurnOutcome {
@@ -465,6 +467,8 @@ export class AgentLoop {
         depth: this.options.depth ?? 0,
         signal,
         seatbeltAvailable: this.options.seatbeltAvailable,
+        checkpoints: this.options.checkpoints,
+        turnId,
         plan: this.options.plan,
         skills: this.options.skillLoader,
         subagents: this.options.subagents,
@@ -523,15 +527,19 @@ export class AgentLoop {
       planMode: session.planMode === 'plan',
       toolNames: this.options.registry.list(this.options.excludeTools ?? []).map((t) => t.name),
       skills: this.options.skills,
-      projectInstructions: await readProjectInstructionsSafe(session.workspaceRoot),
+      projectInstructions: await readProjectInstructionsSafe(session.workspaceRoot, this.options.env),
       model: this.options.model,
+      environment: session.environment,
     });
   }
 }
 
-async function readProjectInstructionsSafe(root: string): Promise<string[]> {
+async function readProjectInstructionsSafe(
+  root: string,
+  env?: ExecutionEnvironment,
+): Promise<string[]> {
   try {
-    return await readProjectInstructions(root);
+    return await readProjectInstructions(root, env);
   } catch {
     return [];
   }

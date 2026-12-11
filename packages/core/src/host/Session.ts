@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import type {
   PermissionPreset,
   RuntimeStreamEvent,
+  SessionEnvironment,
   SessionEvent,
   SessionView,
 } from '@nexus/protocol';
@@ -20,6 +21,8 @@ export interface SessionOptions {
   modelId: string | null;
   title?: string;
   parentSessionId?: string;
+  /** V4：会话绑定的执行环境（本地 / 远程 SSH）。 */
+  environment?: SessionEnvironment;
 }
 
 /**
@@ -34,6 +37,8 @@ export class Session {
   readonly log: JsonlSessionLog;
   readonly events: SessionEvent[];
   readonly parentSessionId?: string;
+  /** V4：会话绑定的执行环境。 */
+  readonly environment: SessionEnvironment;
 
   permissionPreset: PermissionPreset;
   /** plan 模式下写操作被网关硬拦截。 */
@@ -57,6 +62,7 @@ export class Session {
     this.modelId = options.modelId;
     this.title = options.title ?? '新会话';
     this.parentSessionId = options.parentSessionId;
+    this.environment = options.environment ?? { kind: 'local' };
     this.emitter.setMaxListeners(200);
   }
 

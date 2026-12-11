@@ -75,3 +75,28 @@ export class EnvironmentError extends Error {
     this.name = 'EnvironmentError';
   }
 }
+
+/**
+ * 取执行环境的**有效**工作区根目录。
+ *
+ * 远程 SSH 环境的工作区根目录可能是 `~` / `~/app` 这类未展开写法，
+ * 必须由环境自己展开成 POSIX 绝对路径：否则 `path.posix.resolve` 会把它
+ * 拼到**本机** `process.cwd()` 后面，工作区归属判定与围栏全部失效。
+ */
+export async function resolveEffectiveWorkspaceRoot(env: ExecutionEnvironment): Promise<string> {
+  const candidate = env as ExecutionEnvironment & {
+    resolveWorkspaceRoot?: () => Promise<string>;
+  };
+  if (typeof candidate.resolveWorkspaceRoot === 'function') {
+    return candidate.resolveWorkspaceRoot();
+  }
+  return env.workspaceRoot;
+}
+
+/** 已知（已探测或已声明）的远端家目录；未探测时返回 undefined（不触发网络探测）。 */
+export function knownRemoteHomeOf(env: ExecutionEnvironment): string | undefined {
+  const candidate = env as ExecutionEnvironment & {
+    knownRemoteHome?: () => string | undefined;
+  };
+  return typeof candidate.knownRemoteHome === 'function' ? candidate.knownRemoteHome() : undefined;
+}

@@ -1,7 +1,8 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import type { PermissionPreset } from '@nexus/protocol';
+import type { PermissionPreset, SessionEnvironment } from '@nexus/protocol';
+import type { ExecutionEnvironment } from '../env/types.js';
 
 export interface SkillCatalogEntry {
   name: string;
@@ -18,10 +19,25 @@ export interface PromptContext {
   skills: SkillCatalogEntry[];
   projectInstructions: string[];
   model?: string;
+  /** V4：会话绑定的执行环境（远程 SSH 时注入远端主机信息）。 */
+  environment?: SessionEnvironment;
+  /** V4：远程主机标签（如 `ubuntu@10.0.1.8:22`）。 */
+  environmentLabel?: string;
 }
 
-/** 读取目录层级中的 AGENTS.md / CLAUDE.md（自工作区向上，最多 5 层）。 */
-export async function readProjectInstructions(workspaceRoot: string): Promise<string[]> {
+/**
+ * 读取目录层级中的 AGENTS.md / CLAUDE.md（自工作区向上，最多 5 层）。
+ *
+ * 远程 SSH 会话下必须经 `env.stat` + `env.readFile` 读取**远端**文件，
+ * 绝不能用本地 fs 去读远端路径。
+ */
+export async function readProjectInstructions(
+  workspaceRoot: string,
+  env?: ExecutionEnvironment,
+): Promise<string[]> {
+  if (env && env.kind !== 'local') {
+    return readRemoteProjectInstructions(workspaceRoot, env);
+  }
   const out: string[] = [];
   let dir = path.resolve(workspaceRoot);
   for (let depth = 0; depth < 5; depth += 1) {
@@ -37,6 +53,32 @@ export async function readProjectInstructions(workspaceRoot: string): Promise<st
     const parent = path.dirname(dir);
     if (parent === dir) break;
     if (dir === os.homedir()) break;
+    dir = parent;
+  }
+  return out;
+}
+
+/** 远程工作区的项目指令读取（经执行环境抽象）。 */
+async function readRemoteProjectInstructions(
+  workspaceRoot: string,
+  env: ExecutionEnvironment,
+): Promise<string[]> {
+  const out: string[] = [];
+  let dir = path.posix.resolve(workspaceRoot);
+  for (let depth = 0; depth < 5; depth += 1) {
+    for (const file of ['AGENTS.md', 'CLAUDE.md']) {
+      const full = path.posix.join(dir, file);
+      try {
+        const stat = await env.stat(full);
+        if (!stat?.isFile) continue;
+        const read = await env.readFile(full);
+        if (read.content.trim()) out.push(`# ${full}\n${read.content.trim()}`);
+      } catch {
+        /* 文件不存在则跳过 */
+      }
+    }
+    const parent = path.posix.dirname(dir);
+    if (parent === dir) break;
     dir = parent;
   }
   return out;
@@ -64,12 +106,16 @@ export class SystemPromptAssembler {
       ].join('\n'),
     );
 
+    const isRemote = ctx.environment?.kind === 'ssh';
     sections.push(
       [
         '## 环境信息',
         `- 工作目录：${ctx.workspaceRoot}`,
+        isRemote
+          ? `- 当前执行环境：远程 SSH 主机 (${ctx.environmentLabel ?? (ctx.environment?.kind === 'ssh' ? ctx.environment.profileId : 'ssh')}, 远端目录: ${ctx.workspaceRoot})`
+          : `- 当前执行环境：本地工作区`,
         `- 会话模式：${ctx.mode === 'build' ? 'Build（绑定本地项目目录）' : 'Chat（普通对话）'}`,
-        `- 操作系统：${process.platform} ${process.arch}`,
+        `- 操作系统：${isRemote ? '远端 POSIX（Linux/macOS）' : `${process.platform} ${process.arch}`}`,
         `- 当前模型：${ctx.model ?? '未选择'}`,
         `- 当前时间：${new Date().toISOString()}`,
       ].join('\n'),

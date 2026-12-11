@@ -2,6 +2,7 @@ import fsp from 'node:fs/promises';
 import fs from 'node:fs';
 import path from 'node:path';
 import matter from 'gray-matter';
+import type { ExecutionEnvironment } from '../env/types.js';
 
 export interface SkillMeta {
   name: string;
@@ -20,6 +21,25 @@ export interface SkillMeta {
  *
  * 启动时只注入 name + description 目录清单，全文由 skill_read 按需加载。
  */
+/** POSIX 单引号转义。 */
+function posixQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/** 解析 SKILL.md 的 frontmatter（name / description）。 */
+function parseSkillMarkdown(content: string): { name: string; description: string } | null {
+  try {
+    const parsed = matter(content);
+    const name = typeof parsed.data['name'] === 'string' ? (parsed.data['name'] as string) : '';
+    const description =
+      typeof parsed.data['description'] === 'string' ? (parsed.data['description'] as string) : '';
+    if (!name) return null;
+    return { name, description };
+  } catch {
+    return null;
+  }
+}
+
 export class SkillLoader {
   private readonly stateRoot: string;
   private skills = new Map<string, SkillMeta>();
@@ -28,21 +48,69 @@ export class SkillLoader {
     this.stateRoot = options.stateRoot;
   }
 
-  /** 扫描并刷新技能目录。 */
-  async scan(workspaceRoot?: string): Promise<SkillMeta[]> {
+  /**
+   * 扫描并刷新技能目录。
+   *
+   * 远程 SSH 会话（`env.kind !== 'local'`）下，项目技能必须经执行环境读取
+   * **远端**的 SKILL.md，绝不能在本机拼一个远端路径去扫描本地磁盘。
+   */
+  async scan(workspaceRoot?: string, env?: ExecutionEnvironment): Promise<SkillMeta[]> {
     const found = new Map<string, SkillMeta>();
 
     const userDir = path.join(this.stateRoot, 'skills');
     await this.collectFrom(userDir, 'user', found);
 
     if (workspaceRoot) {
-      for (const rel of ['.nexus/skills', '.agents/skills']) {
-        await this.collectFrom(path.join(workspaceRoot, rel), 'project', found);
+      if (env && env.kind !== 'local') {
+        await this.collectRemote(workspaceRoot, found);
+      } else {
+        for (const rel of ['.nexus/skills', '.agents/skills']) {
+          await this.collectFrom(path.join(workspaceRoot, rel), 'project', found);
+        }
       }
     }
 
     this.skills = found;
     return [...found.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  /** 远端项目技能扫描（经执行环境读取远端 SKILL.md）。 */
+  private async collectRemote(
+    workspaceRoot: string,
+    found: Map<string, SkillMeta>,
+  ): Promise<void> {
+    const env = this.remoteEnv;
+    if (!env) return;
+    for (const rel of ['.nexus/skills', '.agents/skills']) {
+      const base = path.posix.join(path.posix.resolve(workspaceRoot), rel);
+      const stat = await env.stat(base).catch(() => null);
+      if (!stat?.isDirectory) continue;
+      const listing = await env
+        .execCommand({ cmd: `ls -1 -- ${posixQuote(base)}`, cwd: base, timeoutMs: 10_000 }, new AbortController().signal)
+        .catch(() => null);
+      if (!listing) continue;
+      for (const name of listing.stdout.split('\n').map((line) => line.trim()).filter(Boolean)) {
+        const skillFile = path.posix.join(base, name, 'SKILL.md');
+        const read = await env.readFile(skillFile).catch(() => null);
+        if (!read) continue;
+        const parsed = parseSkillMarkdown(read.content);
+        if (!parsed) continue;
+        found.set(parsed.name, {
+          name: parsed.name,
+          description: parsed.description,
+          path: skillFile,
+          source: 'project',
+        });
+      }
+    }
+  }
+
+  /** 远程会话的项目技能扫描所需的执行环境（由宿主在会话创建时设置）。 */
+  private remoteEnv: ExecutionEnvironment | undefined;
+
+  /** 设置远程执行环境（供远程项目技能扫描使用）。 */
+  setRemoteEnv(env: ExecutionEnvironment | undefined): void {
+    this.remoteEnv = env;
   }
 
   private async collectFrom(

@@ -5,7 +5,9 @@ import path from 'node:path';
 import type {
   PermissionPreset,
   ProviderConfig,
+  SessionEnvironment,
   SessionView,
+  SshProfile,
 } from '@nexus/protocol';
 import { nexusPaths, resolveStateRoot, sessionDir, type NexusPaths } from '../paths.js';
 import { ConfigStore } from '../config/ConfigStore.js';
@@ -14,6 +16,12 @@ import { JsonlSessionLog } from '../session/JsonlSessionLog.js';
 import { projectSessionView, projectSessionSummary } from '../session/SessionProjector.js';
 import { LocalExecutionEnvironment } from '../env/LocalExecutionEnvironment.js';
 import type { ExecutionEnvironment } from '../env/types.js';
+import { knownRemoteHomeOf, resolveEffectiveWorkspaceRoot } from '../env/types.js';
+import { SshExecutionEnvironment } from '../env/ssh/SshExecutionEnvironment.js';
+import { OpenSshTransport } from '../env/ssh/OpenSshTransport.js';
+import type { SshTransport } from '../env/ssh/SshTransport.js';
+import { CheckpointManager } from '../checkpoints/CheckpointManager.js';
+import { WorkspaceDiffService } from '../checkpoints/WorkspaceDiffService.js';
 import { PathFence } from '../sandbox/PathFence.js';
 import { ApprovalService } from '../approval/ApprovalService.js';
 import { QuestionService } from '../approval/QuestionService.js';
@@ -32,6 +40,7 @@ import { Session } from './Session.js';
 import { SlashCommandRegistry, type HostFacade, type SlashCommandContext } from '../commands/types.js';
 import { registerBasicCommands } from '../commands/basicCommands.js';
 import { registerPlanCommands } from '../commands/planCommands.js';
+import { registerRollbackCommand } from '../commands/rollbackCommands.js';
 import { PlanMode } from '../plan/PlanMode.js';
 import { SkillLoader, type SkillMeta } from '../skills/SkillLoader.js';
 import { McpHub, type McpServerStatus } from '../mcp/McpHub.js';
@@ -62,6 +71,7 @@ import {
 } from '@nexus/protocol';
 import type { FeishuTransport } from '../channels/feishu/FeishuTransport.js';
 import { FeishuChannelPlugin } from '../plugins/builtin/feishuChannelPlugin.js';
+import { SshEnvironmentPlugin } from '../plugins/builtin/sshEnvironmentPlugin.js';
 import type { ChannelStatusSnapshot } from '../plugins/types.js';
 import type { NexusPlugin } from '../plugins/types.js';
 import { isSeatbeltAvailable } from '../sandbox/seatbelt.js';
@@ -81,6 +91,11 @@ export interface HarnessHostOptions {
    * 留空时使用官方 SDK 的真实长连接。
    */
   feishuTransportFactory?: (config: FeishuChannelConfig) => FeishuTransport;
+  /**
+   * V4：SSH 传输层工厂（测试注入 LoopbackSshTransport，实现完全离线的验证）。
+   * 留空时使用系统 OpenSSH 客户端。
+   */
+  sshTransportFactory?: (profile: SshProfile, keyPath: string | undefined) => SshTransport;
 }
 
 export interface SessionRuntime {
@@ -130,10 +145,15 @@ export class HarnessHost implements HostFacade {
   readonly attachmentStore: AttachmentStore;
   /** V3：外部通道管理器（飞书等）。 */
   readonly channels: ChannelManager;
+  /** V4：零侵入影子快照管理器。 */
+  readonly checkpoints: CheckpointManager;
+  /** V4：工作区变更审查服务。 */
+  readonly workspaceDiff: WorkspaceDiffService;
 
   private readonly runtimes = new Map<string, SessionRuntime>();
   private readonly defaultWorkspaceRoot: string;
   private readonly envFactory: (workspaceRoot: string) => ExecutionEnvironment;
+  private readonly sshTransportFactory?: (profile: SshProfile, keyPath: string | undefined) => SshTransport;
   private readonly providerFactory?: (provider: ProviderConfig) => LlmProvider;
   private readonly environmentKind: string;
   private skills: SkillCatalogEntry[] = [];
@@ -151,6 +171,7 @@ export class HarnessHost implements HostFacade {
     this.envFactory = options.env
       ? () => options.env as ExecutionEnvironment
       : (root: string) => new LocalExecutionEnvironment({ workspaceRoot: root });
+    this.sshTransportFactory = options.sshTransportFactory;
 
     this.skillLoader = new SkillLoader({ stateRoot: this.stateRoot });
     this.channels = new ChannelManager({
@@ -173,6 +194,15 @@ export class HarnessHost implements HostFacade {
         if (!provider) return null;
         return this.providerFactory ? this.providerFactory(provider) : buildProvider(provider);
       },
+      // V4：子 Agent 继承父会话的执行环境（远程 SSH 会话沿用同一套 SSH 环境）
+      createEnvironment: (parent: Session, overrideRoot?: string) => {
+        if (overrideRoot && parent.environment.kind !== 'ssh') {
+          return this.envFactory(overrideRoot);
+        }
+        const env = this.createEnvironment(parent);
+        if (overrideRoot && env.kind === 'local') return this.envFactory(overrideRoot);
+        return env;
+      },
     });
 
     for (const tool of [...fileTools, bashTool, askUserTool, planSubmitTool, skillReadTool, spawnSubagentTool, goalManageTool]) {
@@ -181,6 +211,7 @@ export class HarnessHost implements HostFacade {
     registerBasicCommands(this.commands);
     registerPlanCommands(this.commands);
     this.registerGoalCommand();
+    this.registerRollbackCommand();
 
     this.goalDriver = new GoalDriver({
       runTurn: (sessionId, prompt) => this.runTurn(sessionId, prompt, 'goal'),
@@ -228,6 +259,14 @@ export class HarnessHost implements HostFacade {
     /* --------------------------- V3 附件仓库 --------------------------- */
 
     this.attachmentStore = new AttachmentStore({ rootDir: this.paths.attachmentsDir });
+
+    /* --------------------------- V4 快照与变更审查 --------------------------- */
+
+    this.checkpoints = new CheckpointManager({
+      stateRoot: this.stateRoot,
+      getSettings: () => this.config.readSettings(),
+    });
+    this.workspaceDiff = new WorkspaceDiffService({ checkpoints: this.checkpoints });
   }
 
   static async create(options: HarnessHostOptions = {}): Promise<HarnessHost> {
@@ -270,6 +309,15 @@ export class HarnessHost implements HostFacade {
 
     // V3：飞书长连接远程通道（默认不建立外网连接，由 startDaemon() 或
     // 显式 host.channels.start() 启动）
+    // V4：内置远程 SSH 执行环境插件（注册 'ssh' 环境工厂）
+    await host.registerPlugin(
+      new SshEnvironmentPlugin({
+        getProfile: (profileId) => host.config.readSshProfile(profileId),
+        resolveKeyPath: (profile) => host.resolveSshKeyPath(profile),
+        createTransport: options.sshTransportFactory,
+      }),
+    );
+
     await host.registerPlugin(
       new FeishuChannelPlugin({
         host,
@@ -388,6 +436,7 @@ export class HarnessHost implements HostFacade {
       modelId: view.modelId,
       title: view.title,
       parentSessionId: view.parentSessionId ?? undefined,
+      environment: view.environment,
     });
     // 重启后若方案仍在规划 / 审阅阶段，必须恢复 /plan 模式，否则网关会放开写操作
     if (view.plan.phase === 'active' || view.plan.phase === 'reviewing') {
@@ -461,6 +510,50 @@ export class HarnessHost implements HostFacade {
     });
   }
 
+  /**
+   * 注册内置 `/rollback` 斜杠命令（CLI / Web / 飞书三端共用）。
+   */
+  private registerRollbackCommand(): void {
+    registerRollbackCommand(this.commands, {
+      listCheckpoints: async ({ session }) =>
+        (await this.checkpoints.listCheckpoints(session.id)).map((cp) => ({
+          id: cp.id,
+          createdAt: cp.createdAt,
+          triggerTool: cp.triggerTool,
+          fileCount: cp.fileCount,
+          scope: cp.scope,
+        })),
+      previewDiff: async ({ session }, checkpointId) => {
+        const env = this.createEnvironment(session);
+        const preview = await this.checkpoints.previewRollback({
+          sessionId: session.id,
+          env,
+          checkpointId,
+        });
+        return {
+          totalAdditions: preview.totalAdditions,
+          totalDeletions: preview.totalDeletions,
+          changes: preview.changes.map((c) => ({
+            path: c.path,
+            status: c.status,
+            additions: c.additions,
+            deletions: c.deletions,
+          })),
+        };
+      },
+      rollback: async ({ session }, checkpointId, paths) => {
+        const env = this.createEnvironment(session);
+        const result = await this.checkpoints.rollback({
+          session,
+          env,
+          checkpointId,
+          paths,
+        });
+        return result;
+      },
+    });
+  }
+
   /** Cron 任务触发：创建（或复用）绑定工作区的会话并执行一轮。 */
   private async triggerCronTask(task: {
     id: string;
@@ -486,15 +579,32 @@ export class HarnessHost implements HostFacade {
     mode: 'chat' | 'build';
     workspacePath?: string;
     title?: string;
+    environment?: SessionEnvironment;
   }): Promise<Session> {
-    const workspaceRoot = path.resolve(
-      options.workspacePath?.trim()
-        ? options.workspacePath
-        : options.mode === 'chat'
-          ? this.defaultWorkspaceRoot
-          : process.cwd(),
-    );
-    await fsp.mkdir(workspaceRoot, { recursive: true });
+    const environment: SessionEnvironment = options.environment ?? { kind: 'local' };
+    let workspaceRoot: string;
+    if (environment.kind === 'ssh') {
+      // 远程 SSH 会话：workspaceRoot 是**远端** POSIX 路径，
+      // 严禁在本地磁盘 fsp.mkdir（macOS 上会直接 EROFS / EACCES）。
+      const profile = this.config.readSshProfile(environment.profileId);
+      if (!profile) {
+        throw new ValidationError(`SSH 主机档案不存在：${environment.profileId}`);
+      }
+      const requested = (options.workspacePath?.trim() || profile.defaultWorkspacePath).trim();
+      // `~` 开头的路径交由 SSH 环境在首次连接时按远端 $HOME 展开
+      workspaceRoot = requested === '~' || requested.startsWith('~/')
+        ? requested
+        : path.posix.resolve(requested.startsWith('/') ? requested : `/${requested}`);
+    } else {
+      workspaceRoot = path.resolve(
+        options.workspacePath?.trim()
+          ? options.workspacePath
+          : options.mode === 'chat'
+            ? this.defaultWorkspaceRoot
+            : process.cwd(),
+      );
+      await fsp.mkdir(workspaceRoot, { recursive: true });
+    }
 
     const id = `${new Date().toISOString().slice(0, 10)}-${randomUUID().slice(0, 8)}`;
     const dir = sessionDir(this.stateRoot, id);
@@ -513,12 +623,14 @@ export class HarnessHost implements HostFacade {
       providerId: settings.defaultProviderId,
       modelId: settings.defaultModelId,
       title: options.title ?? '新会话',
+      environment,
     });
     await session.append({
       type: 'session/created',
       mode: options.mode,
       workspacePath: workspaceRoot,
       title: options.title,
+      environment,
     });
     if (settings.defaultProviderId && settings.defaultModelId) {
       await session.append({
@@ -534,7 +646,11 @@ export class HarnessHost implements HostFacade {
 
     const runtime = this.createRuntime(session);
     this.runtimes.set(id, runtime);
+    // 远程会话：技能扫描必须走远端执行环境
+    this.skillScanEnv =
+      environment.kind === 'ssh' ? this.createEnvironment(session) : undefined;
     await this.refreshSkills(workspaceRoot);
+    this.skillScanEnv = undefined;
     return session;
   }
 
@@ -715,9 +831,15 @@ export class HarnessHost implements HostFacade {
     }
     const model = session.modelId ?? '';
     const env = this.createEnvironment(session);
+    // 远程 SSH 会话：围栏切换为 POSIX 模式，绝不在本机解析远端路径。
+    // 工作区根目录必须先展开（`~` / `~/app` → 远端 POSIX 绝对路径），
+    // 否则 `path.posix.resolve('~')` 会把远端路径拼到本机 process.cwd() 后面。
+    const fenceContext = await this.resolveFenceContext(env, session.workspaceRoot);
     const fence = new PathFence({
       stateRoot: this.stateRoot,
-      workspaceRoot: session.workspaceRoot,
+      workspaceRoot: fenceContext.workspaceRoot,
+      remote: env.kind !== 'local',
+      remoteHome: fenceContext.remoteHome,
     });
 
     // 无人值守的定时任务不允许弹审批：审批策略固定 never，避免卡死 5 分钟
@@ -748,6 +870,7 @@ export class HarnessHost implements HostFacade {
       attachmentStore: this.attachmentStore,
       supportsVision: this.supportsVision(session),
       providerId: session.providerId ?? undefined,
+      checkpoints: this.checkpoints,
     });
     runtime.currentLoop = loop;
     try {
@@ -826,11 +949,104 @@ export class HarnessHost implements HostFacade {
 
   /* --------------------------- 模型配置 --------------------------- */
 
-  /** 创建会话的执行环境：优先使用插件注册的环境工厂，否则回退默认实现。 */
-  private createEnvironment(session: Session): ExecutionEnvironment {
+  /**
+   * 解析围栏所需的工作区根目录与远端家目录。
+   *
+   * 远程 SSH 会话的工作区根目录可能是 `~` / `~/app` 这类未展开写法，
+   * 必须由执行环境展开成 POSIX 绝对路径后再交给 PathFence，
+   * 否则围栏会把远端路径当成本机相对路径处理（并污染 `process.cwd()`）。
+   */
+  private async resolveFenceContext(
+    env: ExecutionEnvironment,
+    workspaceRoot: string,
+  ): Promise<{ workspaceRoot: string; remoteHome?: string }> {
+    const resolved = await resolveEffectiveWorkspaceRoot(env);
+    return {
+      workspaceRoot: resolved.length > 0 ? resolved : workspaceRoot,
+      remoteHome: knownRemoteHomeOf(env),
+    };
+  }
+
+  /**
+   * 创建会话的执行环境。
+   *
+   * 远程 SSH 会话走 `SshExecutionEnvironment`（基于系统 OpenSSH 客户端，
+   * 零第三方重依赖）；本地会话优先使用插件注册的环境工厂，否则回退默认实现。
+   */
+  createEnvironment(session: Session): ExecutionEnvironment {
+    if (session.environment.kind === 'ssh') {
+      const profile = this.config.readSshProfile(session.environment.profileId);
+      if (!profile) {
+        throw new ValidationError(`SSH 主机档案不存在：${session.environment.profileId}`);
+      }
+      // 优先走插件注册的 SSH 环境工厂（V1 预留的 registerEnvironment 扩展口）
+      const sshFactory = this.plugins.getEnvironmentFactory('ssh');
+      if (sshFactory) {
+        return sshFactory(session.workspaceRoot, {
+          profileId: session.environment.profileId,
+          sessionId: session.id,
+        });
+      }
+      const keyPath = this.resolveSshKeyPath(profile);
+      const transport = this.sshTransportFactory
+        ? this.sshTransportFactory(profile, keyPath)
+        : new OpenSshTransport({
+            profileId: profile.id,
+            host: profile.host,
+            port: profile.port,
+            username: profile.username,
+            authMode: profile.authMode,
+            keyPath,
+            connectTimeoutSec: profile.connectTimeoutSec,
+          });
+      return new SshExecutionEnvironment({
+        transport,
+        workspaceRoot: session.workspaceRoot,
+        remoteHome: undefined,
+      });
+    }
     const factory = this.plugins.getEnvironmentFactory(this.environmentKind);
     if (factory) return factory(session.workspaceRoot);
     return this.envFactory(session.workspaceRoot);
+  }
+
+  /**
+   * 探测 SSH 主机连通性（返回远端 uname 与远端家目录）。
+   *
+   * 走与正式会话完全相同的传输层，因此测试注入回环传输后 100% 离线可用。
+   */
+  async probeSshProfile(profile: SshProfile): Promise<{
+    ok: boolean;
+    uname?: string;
+    remoteHome?: string;
+    error?: string;
+  }> {
+    const keyPath = this.resolveSshKeyPath(profile);
+    const transport: SshTransport = this.sshTransportFactory
+      ? this.sshTransportFactory(profile, keyPath)
+      : new OpenSshTransport({
+          profileId: profile.id,
+          host: profile.host,
+          port: profile.port,
+          username: profile.username,
+          authMode: profile.authMode,
+          keyPath,
+          connectTimeoutSec: profile.connectTimeoutSec,
+        });
+    try {
+      return await transport.probe();
+    } finally {
+      await transport.close?.();
+    }
+  }
+
+  /** 解析 SSH 私钥路径：keyFile 走本机路径，pastedKey 走物化的 0600 文件。 */
+  resolveSshKeyPath(profile: SshProfile): string | undefined {
+    if (profile.authMode === 'keyFile') return profile.keyFilePath;
+    if (profile.authMode === 'pastedKey') {
+      return this.config.materializedKeyPath(profile.id);
+    }
+    return undefined;
   }
 
   createProvider(session: Session): LlmProvider | null {
@@ -939,10 +1155,18 @@ export class HarnessHost implements HostFacade {
 
   /** 重新扫描技能目录并同步系统提示词用的技能清单。 */
   async refreshSkills(workspaceRoot?: string): Promise<SkillMeta[]> {
-    const found = await this.skillLoader.scan(workspaceRoot);
+    const found = await this.skillLoader.scan(workspaceRoot, this.skillScanEnv);
     this.skills = found.map((s) => ({ name: s.name, description: s.description, path: s.path }));
     return found;
   }
+
+  /**
+   * 技能扫描使用的执行环境。
+   *
+   * 远程 SSH 会话下，项目技能必须从**远端**读取，
+   * 因此这里记录当前会话的执行环境供 SkillLoader 使用。
+   */
+  private skillScanEnv: ExecutionEnvironment | undefined;
 
   async activateSkill(session: Session, skillName: string, args: string): Promise<string> {
     await this.refreshSkills(session.workspaceRoot);

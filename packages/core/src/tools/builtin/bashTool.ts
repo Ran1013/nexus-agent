@@ -4,6 +4,8 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { buildSeatbeltProfile, seatbeltWrap } from '../../sandbox/seatbelt.js';
 import { containsPathToken } from '../guards.js';
+import { captureBeforeWrite } from '../../checkpoints/checkpointHooks.js';
+import { isReadOnlyCommand } from '../../sandbox/dangerousCommands.js';
 import type { ToolContext, ToolDefinition, ToolResult } from '../types.js';
 
 const SPILL_THRESHOLD_BYTES = 30 * 1024;
@@ -70,8 +72,15 @@ export const bashTool: ToolDefinition = {
       };
     }
 
+    // V4：非只读命令执行前先拍快照（只读探索轮次零快照开销）
+    if (!isReadOnlyCommand(cmd)) {
+      await captureBeforeWrite(ctx, 'bash', realCwd, undefined);
+    }
+
     let finalCmd = cmd;
-    const seatbeltAvailable = ctx.seatbeltAvailable === true;
+    // 远程 SSH 会话必须跳过本地 macOS sandbox-exec 包装：
+    // 否则会把 `sandbox-exec -p ...` 发到远端 Linux 上，直接 command not found。
+    const seatbeltAvailable = ctx.seatbeltAvailable === true && ctx.env.kind === 'local';
     if (seatbeltAvailable) {
       const profile = buildSeatbeltProfile({
         writableRoots: resolveWritableRoots(ctx, commandVerdict.escalated),

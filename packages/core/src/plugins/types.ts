@@ -6,7 +6,23 @@ import type { TurnOutcome } from '../loop/AgentLoop.js';
 import type { ApprovalDecision } from '@nexus/protocol';
 import type { PendingApproval } from '../approval/ApprovalService.js';
 
-export type EnvironmentFactory = (workspaceRoot: string) => ExecutionEnvironment;
+/**
+ * 执行环境工厂。
+ *
+ * `context.profileId` 供远程环境（SSH）定位具体主机档案；
+ * 旧的仅接收 workspaceRoot 的工厂实现依然兼容。
+ */
+export interface EnvironmentFactoryContext {
+  /** 远程主机档案 id（本地环境为 undefined）。 */
+  profileId?: string;
+  /** 会话 id（便于工厂做会话级隔离）。 */
+  sessionId?: string;
+}
+
+export type EnvironmentFactory = (
+  workspaceRoot: string,
+  context?: EnvironmentFactoryContext,
+) => ExecutionEnvironment;
 
 /** 通道运行态快照。 */
 export interface ChannelStatusSnapshot {
