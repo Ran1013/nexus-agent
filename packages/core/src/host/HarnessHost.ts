@@ -14,6 +14,8 @@ import { ConfigStore } from '../config/ConfigStore.js';
 import { SecretSealer } from '../security/SecretSealer.js';
 import { JsonlSessionLog } from '../session/JsonlSessionLog.js';
 import { projectSessionView, projectSessionSummary } from '../session/SessionProjector.js';
+import { forkSessionEvents } from '../session/SessionForker.js';
+import { exportSessionMarkdown as renderSessionMarkdown } from '../session/SessionExporter.js';
 import { LocalExecutionEnvironment } from '../env/LocalExecutionEnvironment.js';
 import type { ExecutionEnvironment } from '../env/types.js';
 import { knownRemoteHomeOf, resolveEffectiveWorkspaceRoot } from '../env/types.js';
@@ -41,6 +43,7 @@ import { UsageLedger } from '../usage/UsageLedger.js';
 import { BudgetGuard, sumBudgetExtensions } from '../usage/BudgetGuard.js';
 import { estimateUsageCost } from '../usage/pricing.js';
 import { registerBudgetCommand } from '../commands/budgetCommands.js';
+import { registerSessionCommands } from '../commands/sessionCommands.js';
 import { Session } from './Session.js';
 import { SlashCommandRegistry, type HostFacade, type SlashCommandContext } from '../commands/types.js';
 import { registerBasicCommands } from '../commands/basicCommands.js';
@@ -82,7 +85,7 @@ import { SshEnvironmentPlugin } from '../plugins/builtin/sshEnvironmentPlugin.js
 import type { ChannelStatusSnapshot } from '../plugins/types.js';
 import type { NexusPlugin } from '../plugins/types.js';
 import { isSeatbeltAvailable } from '../sandbox/seatbelt.js';
-import { ValidationError } from '../errors.js';
+import { NotFoundError, ValidationError } from '../errors.js';
 
 export interface HarnessHostOptions {
   stateRoot?: string;
@@ -261,6 +264,7 @@ export class HarnessHost implements HostFacade {
     this.registerGoalCommand();
     this.registerRollbackCommand();
     this.registerBudgetCommand();
+    registerSessionCommands(this.commands);
 
     this.goalDriver = new GoalDriver({
       runTurn: (sessionId, prompt) => this.runTurn(sessionId, prompt, 'goal'),
@@ -849,6 +853,70 @@ export class HarnessHost implements HostFacade {
     await this.refreshSkills(workspaceRoot);
     this.skillScanEnv = undefined;
     return session;
+  }
+
+  /**
+   * V7：从会话分叉出新的分支会话。
+   *
+   * 铁律：原会话的日志与事件**零改动**；分支会话独立落盘并注册进运行时表。
+   */
+  async forkSession(
+    sessionId: string,
+    options: { atMessageIndex?: number; atEventSeq?: number; title?: string } = {},
+  ): Promise<Session> {
+    const runtime = this.runtimes.get(sessionId);
+    if (!runtime) {
+      throw new NotFoundError(`会话不存在：${sessionId}`);
+    }
+    const source = runtime.session;
+    const forked = forkSessionEvents(source.events, {
+      ...options,
+      sourceSessionId: source.id,
+    });
+
+    const id = `${new Date().toISOString().slice(0, 10)}-${randomUUID().slice(0, 8)}`;
+    const dir = sessionDir(this.stateRoot, id);
+    await fsp.mkdir(dir, { recursive: true });
+    const logPath = path.join(dir, 'log.jsonl');
+    const payload = `${forked.events.map((event) => JSON.stringify(event)).join('\n')}\n`;
+    // 原子写：先写临时文件再 rename，避免半截日志
+    const tmpPath = `${logPath}.tmp`;
+    await fsp.writeFile(tmpPath, payload, { mode: 0o600 });
+    await fsp.rename(tmpPath, logPath);
+
+    const { log, events } = await JsonlSessionLog.open(logPath);
+    const created = events.find((event) => event.type === 'session/created');
+    const mode = created && created.type === 'session/created' ? created.mode : source.mode;
+    const workspaceRoot =
+      created && created.type === 'session/created' ? created.workspacePath : source.workspaceRoot;
+    const environment =
+      created && created.type === 'session/created' ? created.environment : source.environment;
+
+    const session = new Session({
+      id,
+      mode,
+      workspaceRoot,
+      stateRoot: this.stateRoot,
+      log,
+      events,
+      permissionPreset: source.permissionPreset,
+      providerId: source.providerId,
+      modelId: source.modelId,
+      title: (created && created.type === 'session/created' ? created.title : undefined) ?? '新会话',
+      environment,
+    });
+    session.usageSnapshotProvider = () => this.usageSnapshots.get(id);
+    this.runtimes.set(id, this.createRuntime(session));
+    return session;
+  }
+
+  /** V7：导出会话为脱敏 Markdown 复盘报告。 */
+  async exportSessionMarkdown(sessionId: string): Promise<string> {
+    const runtime = this.runtimes.get(sessionId);
+    if (!runtime) {
+      throw new NotFoundError(`会话不存在：${sessionId}`);
+    }
+    return renderSessionMarkdown(runtime.session);
   }
 
   getSession(id: string): Session | undefined {

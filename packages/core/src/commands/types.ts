@@ -35,6 +35,13 @@ export interface HostFacade {
     activation: string;
   };
   goalCommand(session: Session, args: string): Promise<string>;
+  /** V7：从会话分叉出新的分支会话（原会话零改动）。 */
+  forkSession(
+    sessionId: string,
+    options?: { atMessageIndex?: number; atEventSeq?: number; title?: string },
+  ): Promise<Session>;
+  /** V7：导出会话为脱敏 Markdown 复盘报告。 */
+  exportSessionMarkdown(sessionId: string): Promise<string>;
 }
 
 export interface SlashCommandContext {

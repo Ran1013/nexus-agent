@@ -4,6 +4,8 @@ export * from './security/SecretSealer.js';
 export * from './config/ConfigStore.js';
 export * from './session/JsonlSessionLog.js';
 export * from './session/SessionProjector.js';
+export * from './session/SessionForker.js';
+export * from './session/SessionExporter.js';
 export * from './llm/types.js';
 export * from './llm/OpenAiCompatibleProvider.js';
 export * from './llm/AnthropicProvider.js';
