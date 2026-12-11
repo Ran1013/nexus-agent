@@ -18,6 +18,9 @@ import type {
   SshProfileView,
   FeishuChannelView,
   WebToolsConfigView,
+  KnowledgeCollection,
+  KnowledgeSearchResponse,
+  KnowledgeSyncResult,
 } from '@nexus/protocol';
 
 export interface MemoryOverview {
@@ -53,6 +56,70 @@ export class NexusClient {
 
   health(): Promise<{ ok: boolean; version: string; pid: number }> {
     return this.request('/api/health');
+  }
+
+  /** 纯文本响应请求（带 Bearer 鉴权，绝不把 token 拼进 URL）。 */
+  private async requestText(path: string): Promise<string> {
+    const res = await fetch(`${this.connection.baseUrl}${path}`, {
+      headers: { Authorization: `Bearer ${this.connection.token}` },
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`请求失败 ${res.status} ${path}: ${text.slice(0, 300)}`);
+    }
+    return await res.text();
+  }
+
+  /** V7：会话分叉。 */
+  forkSession(
+    id: string,
+    body: { atMessageIndex?: number; atEventSeq?: number; title?: string } = {},
+  ): Promise<SessionView> {
+    return this.request(`/api/sessions/${encodeURIComponent(id)}/fork`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  /** V7：导出会话为脱敏 Markdown。 */
+  exportSessionMarkdown(id: string): Promise<string> {
+    return this.requestText(`/api/sessions/${encodeURIComponent(id)}/export`);
+  }
+
+  /** V7：列出知识库集合。 */
+  listKnowledge(): Promise<{ collections: KnowledgeCollection[] }> {
+    return this.request('/api/kb');
+  }
+
+  /** V7：新建知识库集合。 */
+  createKnowledge(body: {
+    name: string;
+    rootPath: string;
+    sync?: boolean;
+  }): Promise<{ collection: KnowledgeCollection; sync?: KnowledgeSyncResult }> {
+    return this.request('/api/kb', { method: 'POST', body: JSON.stringify(body) });
+  }
+
+  /** V7：增量同步知识库集合。 */
+  syncKnowledge(id: string): Promise<KnowledgeSyncResult> {
+    return this.request(`/api/kb/${encodeURIComponent(id)}/sync`, { method: 'POST' });
+  }
+
+  /** V7：删除知识库集合。 */
+  deleteKnowledge(id: string): Promise<{ ok: boolean }> {
+    return this.request(`/api/kb/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+
+  /** V7：检索知识库。 */
+  searchKnowledge(params: {
+    query: string;
+    collectionId?: string;
+    topK?: number;
+  }): Promise<KnowledgeSearchResponse> {
+    const search = new URLSearchParams({ q: params.query });
+    if (params.collectionId) search.set('collectionId', params.collectionId);
+    if (params.topK !== undefined) search.set('topK', String(params.topK));
+    return this.request(`/api/kb/search?${search.toString()}`);
   }
 
   listSessions(): Promise<SessionSummary[]> {

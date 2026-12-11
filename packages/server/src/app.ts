@@ -23,6 +23,8 @@ import {
   SessionBudgetSnapshotSchema,
   SshProfileSchema,
   SubmitRequestSchema,
+  ForkSessionRequestSchema,
+  CreateKnowledgeCollectionRequestSchema,
   TestModelRequestSchema,
   WebToolsTestRequestSchema,
   WebToolsUpdateRequestSchema,
@@ -228,6 +230,41 @@ export function createApp(options: AppOptions): Hono {
     const ok = await host.deleteSession(c.req.param('id'));
     if (!ok) return c.json({ error: '会话不存在' }, 404);
     return c.json({ ok: true });
+  });
+
+  /**
+   * V7：会话分叉。
+   *
+   * 会话运行中返回 409（避免分叉出半截历史）；成功返回 201 与新会话视图。
+   */
+  app.post('/api/sessions/:id/fork', async (c) => {
+    const session = host.getSession(c.req.param('id'));
+    if (!session) return c.json({ error: '会话不存在' }, 404);
+    if (session.view().status === 'running') {
+      return c.json({ error: '会话正在运行中，请先停止再分叉' }, 409);
+    }
+    const body = ForkSessionRequestSchema.parse(await c.req.json().catch(() => ({})));
+    const forked = await host.forkSession(session.id, body);
+    return c.json(forked.view(), 201);
+  });
+
+  /**
+   * V7：导出会话为脱敏 Markdown 复盘报告。
+   *
+   * 安全红线：强制 `Content-Disposition: attachment` + `X-Content-Type-Options: nosniff`，
+   * 浏览器绝不内联渲染（防 XSS）。
+   */
+  app.get('/api/sessions/:id/export', async (c) => {
+    const session = host.getSession(c.req.param('id'));
+    if (!session) return c.json({ error: '会话不存在' }, 404);
+    const markdown = await host.exportSessionMarkdown(session.id);
+    const filename = `${session.title || session.id}.md`.replace(/[\\/:*?"<>|]/g, '_');
+    return c.text(markdown, 200, {
+      'Content-Type': 'text/markdown; charset=utf-8',
+      'Content-Disposition': contentDispositionAttachment(filename),
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'private, max-age=0',
+    });
   });
 
   app.post('/api/sessions/:id/submit', async (c) => {
@@ -640,6 +677,55 @@ export function createApp(options: AppOptions): Hono {
       hasMore: result.hasMore,
       matches: result.matches ?? [],
     });
+  });
+
+  /* --------------------------- V7 离线知识库 --------------------------- */
+
+  /** 列出全部知识库集合。 */
+  app.get('/api/kb', async (c) => {
+    const collections = await host.knowledgeStore.list();
+    return c.json({ collections });
+  });
+
+  /** 检索知识库（必须注册在 /api/kb 之后的独立路径上）。 */
+  app.get('/api/kb/search', async (c) => {
+    const query = (c.req.query('q') ?? '').trim();
+    if (!query) return c.json({ query: '', hits: [], collectionIds: [], totalMs: 0 });
+    const collectionId = c.req.query('collectionId')?.trim();
+    const topKRaw = Number(c.req.query('topK') ?? 8);
+    const topK = Number.isFinite(topKRaw) ? topKRaw : 8;
+    const result = await host.knowledgeStore.search(query, {
+      ...(collectionId ? { collectionIds: [collectionId] } : {}),
+      topK,
+    });
+    return c.json(result);
+  });
+
+  /** 新建知识库集合（默认立即同步）。 */
+  app.post('/api/kb', async (c) => {
+    const body = CreateKnowledgeCollectionRequestSchema.parse(await c.req.json());
+    const created = await host.knowledgeStore.create({
+      name: body.name,
+      rootPath: body.rootPath,
+      sync: body.sync,
+    });
+    return c.json(created, 201);
+  });
+
+  /** 增量同步某个集合。 */
+  app.post('/api/kb/:id/sync', async (c) => {
+    const id = c.req.param('id');
+    const collection = await host.knowledgeStore.get(id);
+    if (!collection) return c.json({ error: '知识库集合不存在' }, 404);
+    const result = await host.knowledgeStore.sync(id);
+    return c.json(result);
+  });
+
+  /** 删除知识库集合。 */
+  app.delete('/api/kb/:id', async (c) => {
+    const ok = await host.knowledgeStore.remove(c.req.param('id'));
+    if (!ok) return c.json({ error: '知识库集合不存在' }, 404);
+    return c.json({ ok: true });
   });
 
   /* --------------------------- 联网工具 --------------------------- */

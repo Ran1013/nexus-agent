@@ -548,6 +548,154 @@ async function main(): Promise<void> {
       }
     });
 
+  /* --------------------------- V7 会话分支与导出 --------------------------- */
+
+  const session = program.command('session').description('会话分支与导出');
+  session
+    .command('fork')
+    .description('从指定会话分叉出新的分支会话')
+    .argument('<id>', '源会话 id')
+    .option('--at <index>', '按消息序号分叉（0 起，缺省为最新消息）')
+    .option('--title <title>', '分支会话标题')
+    .action(async (id: string, options: { at?: string; title?: string }) => {
+      const client = await connect();
+      const atRaw = options.at;
+      const atMessageIndex = atRaw !== undefined ? Number(atRaw) : undefined;
+      if (atMessageIndex !== undefined && !Number.isInteger(atMessageIndex)) {
+        console.log(chalk.red('--at 必须是整数消息序号。'));
+        process.exitCode = 1;
+        return;
+      }
+      const forked = await client.forkSession(id, {
+        ...(atMessageIndex !== undefined ? { atMessageIndex } : {}),
+        ...(options.title ? { title: options.title } : {}),
+      });
+      console.log(chalk.green(`已创建分支会话：${forked.sessionId}`));
+      console.log(chalk.dim(`  来源会话：${id}`));
+      console.log(chalk.dim(`  截断点 seq：${forked.forkedFromEventSeq ?? '未知'}`));
+    });
+  session
+    .command('export')
+    .description('导出会话为脱敏 Markdown 复盘报告')
+    .argument('<id>', '会话 id')
+    .option('-o, --out <file>', '写入文件（缺省打印到标准输出）')
+    .action(async (id: string, options: { out?: string }) => {
+      const client = await connect();
+      const markdown = await client.exportSessionMarkdown(id);
+      if (options.out) {
+        const { writeFile } = await import('node:fs/promises');
+        await writeFile(options.out, markdown, 'utf8');
+        console.log(chalk.green(`已导出到 ${options.out}`));
+        return;
+      }
+      process.stdout.write(markdown);
+    });
+
+  /* --------------------------- V7 离线知识库 --------------------------- */
+
+  const kb = program.command('kb').description('离线本地知识库管理');
+  kb
+    .command('list')
+    .description('列出知识库集合')
+    .action(async () => {
+      const client = await connect();
+      const { collections } = await client.listKnowledge();
+      if (collections.length === 0) {
+        console.log(chalk.yellow('还没有任何知识库集合。用法：nexus kb add <名称> <路径>'));
+        return;
+      }
+      for (const collection of collections) {
+        console.log(
+          chalk.bold(`[${collection.id}] ${collection.name}`) +
+            `\n  路径：${collection.rootPath}` +
+            `\n  文件：${collection.fileCount}  切片：${collection.chunkCount}` +
+            `\n  最近同步：${collection.lastSyncedAt ?? '从未'}`,
+        );
+        if (collection.warnings.length > 0) {
+          console.log(chalk.yellow(`  告警：${collection.warnings.join('；')}`));
+        }
+      }
+    });
+  kb
+    .command('add')
+    .description('新建知识库集合并立即索引')
+    .argument('<name>', '集合名称')
+    .argument('<path>', '本地目录或文件路径')
+    .action(async (name: string, target: string) => {
+      const client = await connect();
+      const created = await client.createKnowledge({ name, rootPath: target });
+      console.log(chalk.green(`已创建知识库集合：${created.collection.id}`));
+      if (created.sync) {
+        console.log(
+          chalk.dim(
+            `  新增 ${created.sync.added} / 变更 ${created.sync.updated} / 跳过 ${created.sync.skipped} / 切片 ${created.sync.chunkCount}`,
+          ),
+        );
+      }
+    });
+  kb
+    .command('sync')
+    .description('增量同步知识库集合')
+    .argument('[id]', '集合 id（缺省同步全部）')
+    .action(async (id?: string) => {
+      const client = await connect();
+      if (id) {
+        const result = await client.syncKnowledge(id);
+        console.log(
+          chalk.green(
+            `同步完成：新增 ${result.added} / 变更 ${result.updated} / 删除 ${result.removed} / 未变 ${result.unchanged}`,
+          ),
+        );
+        return;
+      }
+      const { collections } = await client.listKnowledge();
+      for (const collection of collections) {
+        const result = await client.syncKnowledge(collection.id);
+        console.log(
+          chalk.dim(
+            `[${collection.id}] 新增 ${result.added} / 变更 ${result.updated} / 删除 ${result.removed}`,
+          ),
+        );
+      }
+    });
+  kb
+    .command('search')
+    .description('检索知识库（BM25）')
+    .argument('<query...>', '检索关键词')
+    .option('--collection <id>', '限定集合 id')
+    .option('--top <k>', '返回片段数（1..20，默认 8）')
+    .action(async (queryParts: string[], options: { collection?: string; top?: string }) => {
+      const client = await connect();
+      const query = queryParts.join(' ');
+      const topRaw = options.top;
+      const topK = topRaw !== undefined ? Number(topRaw) : undefined;
+      const result = await client.searchKnowledge({
+        query,
+        ...(options.collection ? { collectionId: options.collection } : {}),
+        ...(topK !== undefined && Number.isFinite(topK) ? { topK } : {}),
+      });
+      if (result.hits.length === 0) {
+        console.log(chalk.yellow(`未检索到与「${query}」相关的内容。`));
+        return;
+      }
+      for (const [index, hit] of result.hits.entries()) {
+        console.log(
+          chalk.bold(`${index + 1}. [${hit.collectionName}] ${hit.relPath}`) +
+            `（第 ${hit.startLine}-${hit.endLine} 行，得分 ${hit.score}）`,
+        );
+        console.log(`   ${hit.snippet}`);
+      }
+    });
+  kb
+    .command('remove')
+    .description('删除知识库集合')
+    .argument('<id>', '集合 id')
+    .action(async (id: string) => {
+      const client = await connect();
+      await client.deleteKnowledge(id);
+      console.log(chalk.green(`已删除知识库集合：${id}`));
+    });
+
   const model = program.command('model').description('模型提供商管理');
   model
     .command('list')
