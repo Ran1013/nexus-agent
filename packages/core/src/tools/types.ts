@@ -9,6 +9,7 @@ import type { SubagentManager } from '../subagent/SubagentManager.js';
 import type { GoalDriver } from '../goal/GoalDriver.js';
 import type { Session } from '../host/Session.js';
 import type { CheckpointManager } from '../checkpoints/CheckpointManager.js';
+import type { AttachmentStore } from '../attachments/AttachmentStore.js';
 
 export class ToolDeniedError extends Error {
   constructor(message: string) {
@@ -64,6 +65,8 @@ export interface ToolContext {
   seatbeltAvailable?: boolean;
   /** V4：零侵入快照管理器（写操作前惰性拍取检查点）。 */
   checkpoints?: CheckpointManager;
+  /** V6：附件仓库（供 `read_attachment` 工具读取文档提取文本）。 */
+  attachmentStore?: AttachmentStore;
   /** V4：当前轮次 id（同一轮最多产生一个检查点）。 */
   turnId?: string;
   onProgress?: (detail: string) => void;

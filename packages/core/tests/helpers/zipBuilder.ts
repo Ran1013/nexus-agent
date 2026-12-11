@@ -116,7 +116,7 @@ export function buildPdf(
     'BT',
     '/F1 12 Tf',
     '72 720 Td',
-    ...lines.map((line) => `(${escapePdfText(line)}) Tj`),
+    ...lines.map((line) => `<${utf16BeHex(line)}> Tj`),
     'ET',
   ];
   const contentText = `${contentLines.join('\n')}\n`;
@@ -160,6 +160,14 @@ export function buildPdf(
 /** PDF 文本字面量转义。 */
 function escapePdfText(text: string): string {
   return text.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+}
+
+/** 文本 → UTF-16BE 十六进制串（带 FEFF BOM，PDF 标准写法）。 */
+function utf16BeHex(text: string): string {
+  const buffer = Buffer.from(`\uFEFF${text}`, 'utf16le');
+  const swapped = Buffer.from(buffer);
+  swapped.swap16();
+  return swapped.toString('hex').toUpperCase();
 }
 
 /* ------------------------------------------------------------------ */

@@ -34,6 +34,7 @@ export * from './subagent/SubagentManager.js';
 export * from './commands/planCommands.js';
 export * from './tools/builtin/planSubmitTool.js';
 export * from './tools/builtin/skillReadTool.js';
+export * from './tools/builtin/readAttachmentTool.js';
 export * from './tools/builtin/spawnSubagentTool.js';
 export * from './goal/GoalDriver.js';
 export * from './cron/CronScheduler.js';

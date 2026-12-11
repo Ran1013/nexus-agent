@@ -54,6 +54,7 @@ import { planSubmitTool } from '../tools/builtin/planSubmitTool.js';
 import { skillReadTool } from '../tools/builtin/skillReadTool.js';
 import { spawnSubagentTool } from '../tools/builtin/spawnSubagentTool.js';
 import { goalManageTool } from '../tools/builtin/goalManageTool.js';
+import { readAttachmentTool } from '../tools/builtin/readAttachmentTool.js';
 import { GoalDriver } from '../goal/GoalDriver.js';
 import { CronScheduler } from '../cron/CronScheduler.js';
 import { PluginRegistry } from '../plugins/PluginRegistry.js';
@@ -252,7 +253,7 @@ export class HarnessHost implements HostFacade {
         await this.recordUsage(child, usage, 'subagent');
       },
     });
-    for (const tool of [...fileTools, bashTool, askUserTool, planSubmitTool, skillReadTool, spawnSubagentTool, goalManageTool]) {
+    for (const tool of [...fileTools, bashTool, askUserTool, planSubmitTool, skillReadTool, spawnSubagentTool, goalManageTool, readAttachmentTool]) {
       this.registry.register(tool);
     }
     registerBasicCommands(this.commands);

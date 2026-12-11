@@ -1,5 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import type { RuntimeStreamEvent, AttachmentRef, MessageOrigin } from '@nexus/protocol';
+import {
+  DOCUMENT_INLINE_CHAR_LIMIT,
+  DOCUMENT_PREVIEW_CHARS,
+  type RuntimeStreamEvent,
+  type AttachmentRef,
+  type MessageOrigin,
+} from '@nexus/protocol';
 import type { ExecutionEnvironment } from '../env/types.js';
 import type { PathFence } from '../sandbox/PathFence.js';
 import type { ApprovalService } from '../approval/ApprovalService.js';
@@ -102,6 +108,11 @@ export function nonVisionMessage(providerId: string, modelId: string): string {
   );
 }
 
+/** 附件名转义（避免破坏 `<nexus_attachment ...>` 标签的属性解析）。 */
+function escapeAttribute(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
 /**
  * Agent 主循环：一个 Turn（用户/系统触发）包含多个 Step（一次 LLM 调用 + 工具执行）。
  * 模型可见上下文完全由 log.jsonl 投影而来，保证 Model-Visible = Logged。
@@ -161,9 +172,13 @@ export class AgentLoop {
         });
       }
 
-      // V3 场景 A：当前消息携带图片，但会话模型不支持视觉识图。
-      // 不发起任何外部 LLM 请求，直接给出可执行的引导回复。
-      if ((options.attachments?.length ?? 0) > 0 && !this.options.supportsVision) {
+      // V3 场景 A：当前消息携带**图片**，但会话模型不支持视觉识图。
+      // V6：纯文档消息（kind === 'document'）绝不触发本拦截，
+      // 纯文本模型照样能读文档正文。
+      const hasImages = (options.attachments ?? []).some(
+        (attachment) => (attachment.kind ?? 'image') === 'image',
+      );
+      if (hasImages && !this.options.supportsVision) {
         await session.append({
           type: 'assistant/message',
           content: nonVisionMessage(
@@ -466,11 +481,15 @@ export class AgentLoop {
   }
 
   /**
-   * 把消息里的图片附件水合为模型可用的图像载荷。
+   * 把消息里的附件水合为模型可用的上下文。
    *
-   * - 支持视觉：读取二进制 → Base64 → 写入 `message.images`；
-   * - 不支持视觉：把历史图片降级为文本占位说明（场景 B），
-   *   保证中途切换到纯文本模型时历史会话仍可无缝继续。
+   * - 图片附件（V3）：
+   *   - 支持视觉：读取二进制 → Base64 → 写入 `message.images`；
+   *   - 不支持视觉：降级为文本占位说明（场景 B），保证中途切换到纯文本模型时历史会话仍可继续。
+   * - 文档附件（V6）：
+   *   - 文本长度 <= `DOCUMENT_INLINE_CHAR_LIMIT`：整段注入 `<nexus_attachment>` 包裹的正文；
+   *   - 超长或存在提取告警：只注入元信息 + 前 `DOCUMENT_PREVIEW_CHARS` 字预览，
+   *     并明确提示模型可用 `read_attachment` 分页 / 检索阅读完整内容。
    */
   private async hydrateAttachments(messages: ModelMessage[]): Promise<void> {
     const store = this.options.attachmentStore;
@@ -482,18 +501,34 @@ export class AgentLoop {
       const refs = message.attachments ?? [];
       if (refs.length === 0) continue;
 
+      const imageRefs = refs.filter((ref) => (ref.kind ?? 'image') === 'image');
+      const documentRefs = refs.filter((ref) => ref.kind === 'document');
+
+      // V6：文档附件与视觉能力无关，任何模型（含纯文本模型）都要注入正文
+      let injected = '';
+      for (const ref of documentRefs) {
+        injected += await this.hydrateDocument(store, ref);
+      }
+
+      if (imageRefs.length === 0) {
+        if (injected) message.content = `${message.content}${injected}`;
+        // 文档已水合进正文，不再携带冗余附件标记
+        message.attachments = [];
+        continue;
+      }
+
       if (!vision) {
         // 场景 B：历史图片降级为文本占位
-        const note = refs
+        const note = imageRefs
           .map((r) => `\n[历史图片附件: ${r.name} (${r.mime}), 当前纯文本模型已省略图像内容]`)
           .join('');
-        message.content = `${message.content}${note}`;
+        message.content = `${message.content}${injected}${note}`;
         message.attachments = [];
         continue;
       }
 
       const images: LlmImagePart[] = [];
-      for (const ref of refs) {
+      for (const ref of imageRefs) {
         try {
           const payload = await store.readBase64(ref.id);
           images.push({ mime: payload.mime, base64: payload.base64, name: ref.name });
@@ -502,6 +537,56 @@ export class AgentLoop {
         }
       }
       if (images.length > 0) message.images = images;
+      if (injected) message.content = `${message.content}${injected}`;
+      // 文档已水合进正文，不再携带冗余附件标记
+      message.attachments = [];
+    }
+  }
+
+  /**
+   * V6：按长度分级水合单个文档附件，返回要拼进 user 消息正文的片段。
+   */
+  private async hydrateDocument(
+    store: import('../attachments/AttachmentStore.js').AttachmentStore,
+    ref: AttachmentRef,
+  ): Promise<string> {
+    const warning = ref.extractionWarning;
+    try {
+      const page = await store.readExtractedText(ref.id, {
+        offset: 0,
+        limit: DOCUMENT_INLINE_CHAR_LIMIT,
+      });
+      const total = page.totalChars;
+      if (!warning && total <= DOCUMENT_INLINE_CHAR_LIMIT) {
+        return (
+          `\n<nexus_attachment id="${ref.id}" name="${escapeAttribute(ref.name)}" ` +
+          `kind="document" mime="${ref.mime}" chars="${total}">\n${page.content}\n</nexus_attachment>`
+        );
+      }
+      // 超长或带告警：只给预览 + 工具引导
+      const preview = page.content.slice(0, DOCUMENT_PREVIEW_CHARS);
+      const meta = [
+        `文件: ${ref.name}`,
+        `类型: ${ref.mime}`,
+        `总字符数: ${total}`,
+        ref.pageCount ? `页数: ${ref.pageCount}` : '',
+        ref.sheetCount ? `工作表数: ${ref.sheetCount}` : '',
+        warning ? `提取告警: ${warning}` : '',
+      ]
+        .filter((line) => line.length > 0)
+        .join(' | ');
+      return (
+        `\n<nexus_attachment id="${ref.id}" name="${escapeAttribute(ref.name)}" ` +
+        `kind="document" mime="${ref.mime}" chars="${total}" preview="true">\n` +
+        `【文档信息】${meta}\n【前 ${preview.length} 字符预览】\n${preview}\n</nexus_attachment>\n` +
+        `文档较长，请使用 read_attachment(attachmentId="${ref.id}") 分页或检索阅读完整内容。`
+      );
+    } catch {
+      return (
+        `\n<nexus_attachment id="${ref.id}" name="${escapeAttribute(ref.name)}" ` +
+        `kind="document" mime="${ref.mime}" error="true">\n` +
+        `（文档提取文本不可用，请改用其他方式获取内容。）\n</nexus_attachment>`
+      );
     }
   }
 
@@ -609,6 +694,7 @@ export class AgentLoop {
         signal,
         seatbeltAvailable: this.options.seatbeltAvailable,
         checkpoints: this.options.checkpoints,
+        attachmentStore: this.options.attachmentStore,
         turnId,
         plan: this.options.plan,
         skills: this.options.skillLoader,
