@@ -9,6 +9,7 @@ import { CronTaskSchema, ProviderViewSchema, SettingsSchema } from './config.js'
 import { AttachmentRefSchema, MessageOriginSchema } from './attachments.js';
 import { CheckpointSummarySchema } from './checkpoints.js';
 import { SessionEnvironmentSchema } from './ssh.js';
+import { SessionBudgetSnapshotSchema } from './usage.js';
 
 /* ---------------------------- 会话视图 ---------------------------- */
 
@@ -81,6 +82,8 @@ export const SessionViewSchema = z.object({
   environment: SessionEnvironmentSchema.default({ kind: 'local' }),
   /** V4：本会话的全部检查点（按时间倒序）。 */
   checkpoints: z.array(CheckpointSummarySchema).default([]),
+  /** V5：本会话的 Token / 费用预算快照（未产生用量时为 undefined）。 */
+  usageSummary: SessionBudgetSnapshotSchema.optional(),
 });
 export type SessionView = z.infer<typeof SessionViewSchema>;
 

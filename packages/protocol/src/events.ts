@@ -35,6 +35,20 @@ export const UsageSchema = z.object({
   inputTokens: z.number().optional(),
   outputTokens: z.number().optional(),
   totalTokens: z.number().optional(),
+  /** V5：缓存命中输入 Token。 */
+  cacheReadTokens: z.number().optional(),
+  /** V5：缓存写入 Token。 */
+  cacheWriteTokens: z.number().optional(),
+  /** V5：按单价表估算的美元费用；未定价模型为 null。 */
+  estimatedCostUsd: z.number().nullable().optional(),
+  /** V5：实际使用的 Provider。 */
+  providerId: z.string().optional(),
+  /** V5：实际使用的模型。 */
+  modelId: z.string().optional(),
+  /** V5：本次调用承担的角色槽位。 */
+  role: z.enum(['primary', 'fast', 'reasoning']).optional(),
+  /** V5：触发故障回退时的原目标模型标识。 */
+  fallbackFrom: z.string().optional(),
 });
 export type Usage = z.infer<typeof UsageSchema>;
 
@@ -249,6 +263,26 @@ export const CheckpointRestoredEventSchema = z.object({
   deletedPaths: z.array(z.string()),
 });
 
+/** V5：用户为当前会话临时追加预算额度。 */
+export const BudgetExtendedEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('budget/extended'),
+  extraCostUsd: z.number().nonnegative().default(0),
+  extraTokens: z.number().int().nonnegative().default(0),
+  note: z.string().optional(),
+});
+
+/** V5：预算熔断（100% 超限）事件。 */
+export const BudgetExceededEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('budget/exceeded'),
+  turnId: z.string(),
+  dimension: z.enum(['session_cost', 'session_token', 'daily_cost']),
+  currentValue: z.number(),
+  limitValue: z.number(),
+  message: z.string(),
+});
+
 export const SessionEventSchema = z.discriminatedUnion('type', [
   SessionCreatedEventSchema,
   PermissionChangeEventSchema,
@@ -272,6 +306,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   SubagentCompletedEventSchema,
   CheckpointCreatedEventSchema,
   CheckpointRestoredEventSchema,
+  BudgetExtendedEventSchema,
+  BudgetExceededEventSchema,
 ]);
 export type SessionEvent = z.infer<typeof SessionEventSchema>;
 export type SessionEventType = SessionEvent['type'];
@@ -344,6 +380,16 @@ export const RuntimeStreamEventSchema = z.discriminatedUnion('type', [
     message: z.string().default(''),
     byteLength: z.number().int().optional(),
     limitBytes: z.number().int().optional(),
+  }),
+  z.object({
+    type: z.literal('runtime/budget-warning'),
+    sessionId: z.string(),
+    level: z.enum(['warning', 'exceeded']),
+    dimension: z.enum(['session_cost', 'session_token', 'daily_cost']),
+    ratio: z.number(),
+    currentValue: z.number(),
+    limitValue: z.number(),
+    message: z.string().default(''),
   }),
 ]);
 export type RuntimeStreamEvent = z.infer<typeof RuntimeStreamEventSchema>;

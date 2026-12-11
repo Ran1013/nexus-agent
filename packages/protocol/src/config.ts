@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { PermissionPresetSchema } from './permissions.js';
+import { BudgetConfigSchema, ModelRoutingConfigSchema } from './usage.js';
 
 export const ModelDescriptorSchema = z.object({
   id: z.string(),
@@ -10,6 +11,14 @@ export const ModelDescriptorSchema = z.object({
   supportsReasoning: z.boolean().default(false),
   /** 是否支持视觉识图；留空时按模型名自动推断。 */
   supportsVision: z.boolean().optional(),
+  /** V5：输入单价（USD / 100 万 Token）。留空时回退内置价表，未命中则为 null（不瞎猜）。 */
+  inputPricePer1M: z.number().nonnegative().optional(),
+  /** V5：输出单价（USD / 100 万 Token）。 */
+  outputPricePer1M: z.number().nonnegative().optional(),
+  /** V5：缓存命中单价（USD / 100 万 Token）。 */
+  cacheReadPricePer1M: z.number().nonnegative().optional(),
+  /** V5：缓存写入单价（USD / 100 万 Token）。 */
+  cacheWritePricePer1M: z.number().nonnegative().optional(),
 });
 export type ModelDescriptor = z.infer<typeof ModelDescriptorSchema>;
 
@@ -80,6 +89,10 @@ export const SettingsSchema = z.object({
   checkpointMaxFileSizeMb: z.number().int().positive().default(10),
   /** V4：影子快照库总容量上限（MB），超出自动淘汰最旧快照。 */
   checkpointMaxTotalSizeMb: z.number().int().positive().default(500),
+  /** V5：多模型角色路由（fast / reasoning / fallback 槽位）。 */
+  modelRouting: ModelRoutingConfigSchema.default({}),
+  /** V5：分级预算上限（会话费用 / 会话 Token / 每日费用）。 */
+  budget: BudgetConfigSchema.default({}),
 });
 export type Settings = z.infer<typeof SettingsSchema>;
 

@@ -104,6 +104,8 @@ export class PathFence {
       path.join(this.stateRoot, 'channels'),
       // V4：零侵入影子快照库（模型绝不可篡改或删除回滚快照）
       path.join(this.stateRoot, 'checkpoints'),
+      // V5：Token / 费用账本（模型绝不可篡改或清空用量与预算记录）
+      path.join(this.stateRoot, 'usage'),
     ];
     // 软链接别名（macOS /var → /private/var）必须一并纳入受保护前缀，
     // 否则同一目录会被 Seatbelt profile 与同步判定当成两个不同路径。
@@ -118,6 +120,7 @@ export class PathFence {
         'attachments',
         'channels',
         'checkpoints',
+        'usage',
       ]) {
         out.push(path.join(this.rawStateRoot, rel));
       }

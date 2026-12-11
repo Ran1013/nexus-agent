@@ -54,6 +54,8 @@ export interface NexusPaths {
   sshKeysDir: string;
   /** V4：零侵入影子快照库（纳入 PathFence 受保护绝对禁区）。 */
   checkpointsDir: string;
+  /** V5：Token / 费用按月分片 JSONL 账本目录（纳入 PathFence 受保护绝对禁区）。 */
+  usageDir: string;
 }
 
 export function nexusPaths(stateRoot: string): NexusPaths {
@@ -88,6 +90,7 @@ export function nexusPaths(stateRoot: string): NexusPaths {
     sshFile: path.join(stateRoot, 'config', 'ssh.json'),
     sshKeysDir: path.join(stateRoot, 'secrets', 'ssh-keys'),
     checkpointsDir: path.join(stateRoot, 'checkpoints'),
+    usageDir: path.join(stateRoot, 'usage'),
   };
 }
 
