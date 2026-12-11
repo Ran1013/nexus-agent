@@ -2,6 +2,8 @@ import type {
   AttachmentRef,
   CheckpointStoreStatus,
   CheckpointSummary,
+  SessionBudgetSnapshot,
+  UsageSummaryResponse,
   CronTask,
   DraftDetail,
   MemoryDocument,
@@ -253,6 +255,41 @@ export class NexusClient {
 
   runCron(id: string): Promise<{ ok: boolean }> {
     return this.request(`/api/cron/${id}/run`, { method: 'POST' });
+  }
+
+  /* --------------------------- V5 用量与预算 --------------------------- */
+
+  usageSummary(days = 7): Promise<UsageSummaryResponse> {
+    return this.request(`/api/usage/summary?days=${Math.max(1, Math.min(365, Math.trunc(days)))}`);
+  }
+
+  sessionUsage(sessionId: string): Promise<{
+    budget: SessionBudgetSnapshot;
+    records: {
+      timestamp: string;
+      role: string;
+      source: string;
+      providerId: string;
+      modelId: string;
+      fallbackFrom?: string;
+      inputTokens: number;
+      outputTokens: number;
+      cacheReadTokens: number;
+      totalTokens: number;
+      estimatedCostUsd: number | null;
+    }[];
+  }> {
+    return this.request(`/api/sessions/${sessionId}/usage`);
+  }
+
+  extendBudget(
+    sessionId: string,
+    payload: { extraCostUsd?: number; extraTokens?: number; note?: string },
+  ): Promise<{ ok: boolean; budget: SessionBudgetSnapshot; view: SessionView }> {
+    return this.request(`/api/sessions/${sessionId}/budget/extend`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   }
 
   getSettings(): Promise<Settings> {

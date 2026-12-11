@@ -42,6 +42,18 @@ export async function runInteractive(options: TuiOptions): Promise<void> {
 
   const printStatus = (view: SessionView): void => {
     const badges: string[] = [];
+    // V5：本会话累计 Token 与估算费用
+    const usage = view.usageSummary;
+    if (usage) {
+      const cost =
+        usage.estimatedCostUsd === null ? '费用未定价' : `$${usage.estimatedCostUsd.toFixed(4)}`;
+      badges.push(chalk.dim(`${formatTokens(usage.totalTokens)} tok · ${cost}`));
+      if (usage.warningLevel === 'warning') {
+        badges.push(chalk.yellow('⚠ 预算 80%'));
+      } else if (usage.warningLevel === 'exceeded') {
+        badges.push(chalk.red('⛔ 预算已用尽'));
+      }
+    }
     // V4：远程 SSH 会话在顶部状态栏醒目显示 [SSH ...] 徽标
     if (view.environment?.kind === 'ssh') {
       const profileId = view.environment.profileId;
@@ -112,6 +124,18 @@ export async function runInteractive(options: TuiOptions): Promise<void> {
         console.log(
           chalk.yellow(`\n💡 新增 ${count} 份待审阅的记忆/技能草稿，输入 /drafts 查看并确认`),
         );
+      }
+      return;
+    }
+    if (event['type'] === 'runtime/budget-warning') {
+      const level = String(event['level'] ?? 'warning');
+      const message = String(event['message'] ?? '');
+      if (level === 'exceeded') {
+        console.log(chalk.red(`\n⛔ ${message}`));
+        console.log(chalk.dim('追加额度后即可继续：/budget +$0.50 或 /budget +50k'));
+      } else {
+        console.log(chalk.yellow(`\n⚠ ${message}`));
+        console.log(chalk.dim('如需继续：/budget +$0.50 或 /budget +50k'));
       }
       return;
     }
@@ -337,4 +361,11 @@ export function spawnDaemonEntry(entryPath: string, stateRoot: string): void {
     env: { ...process.env, NEXUS_HOME: stateRoot },
   });
   child.unref();
+}
+
+/** Token 数紧凑显示（12.4k / 3.2M）。 */
+function formatTokens(tokens: number): string {
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}k`;
+  return String(tokens);
 }

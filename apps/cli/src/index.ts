@@ -120,6 +120,29 @@ async function main(): Promise<void> {
       // V3：先上传本地图片，拿到 attachmentIds 后连同文本一起提交
       const attachmentIds = await uploadLocalImages(client, options.image ?? []);
 
+      const promptText = promptParts.join(' ');
+
+      // V5：斜杠命令（如 /budget、/budget +50k）不会触发模型流式输出，
+      // 必须单独走「提交 → 轮询会话视图 → 打印命令回复」的路径。
+      if (promptText.trim().startsWith('/')) {
+        await client.submit(session.sessionId, promptText, attachmentIds);
+        const deadline = Date.now() + 30_000;
+        for (;;) {
+          const view = await client.getSession(session.sessionId);
+          const last = view.messages[view.messages.length - 1];
+          if (last && last.role === 'assistant' && last.content.length > 0) {
+            console.log(last.content);
+            break;
+          }
+          if (Date.now() > deadline) {
+            console.log(chalk.yellow('命令执行超时，请稍后重试。'));
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 200));
+        }
+        process.exit(0);
+      }
+
       const controller = new AbortController();
       let failed = false;
       let sawActivity = false;
@@ -456,6 +479,55 @@ async function main(): Promise<void> {
       const client = await connect();
       await client.clearCheckpoints();
       console.log(chalk.green('快照库已清空。'));
+    });
+
+  const usage = program.command('usage').description('Token 与费用用量统计');
+  usage
+    .option('--days <n>', '统计最近天数（1..365，默认 7）', '7')
+    .description('查看最近 N 天的 Token 与费用消耗')
+    .action(async (opts: { days?: string }) => {
+      const client = await connect();
+      const days = Number(opts.days ?? '7');
+      const summary = await client.usageSummary(Number.isFinite(days) ? days : 7);
+      console.log(chalk.bold(`最近 ${summary.days} 天用量`));
+      console.log(`  调用次数：${summary.totalCalls}`);
+      console.log(`  总 Token：${summary.totalTokens}`);
+      console.log(
+        `  估算费用：$${summary.totalCostUsd.toFixed(4)}${
+          summary.unpricedCalls > 0 ? chalk.dim(`（${summary.unpricedCalls} 次未命中单价表，未计入）`) : ''
+        }`,
+      );
+      console.log(
+        chalk.dim(
+          `  输入 ${summary.inputTokens} · 输出 ${summary.outputTokens} · 缓存命中 ${summary.cacheReadTokens}`,
+        ),
+      );
+      if (summary.byModel.length > 0) {
+        console.log(chalk.bold('\n按模型 Top 消耗'));
+        for (const model of summary.byModel.slice(0, 10)) {
+          console.log(
+            `  ${model.providerId}/${model.modelId}  调用=${model.calls}  Token=${model.totalTokens}  费用=$${model.costUsd.toFixed(4)}`,
+          );
+        }
+      }
+      if (summary.byRole.length > 0) {
+        console.log(chalk.bold('\n按角色消耗'));
+        for (const role of summary.byRole) {
+          console.log(
+            `  ${role.role}  调用=${role.calls}  Token=${role.totalTokens}  费用=$${role.costUsd.toFixed(4)}`,
+          );
+        }
+      }
+      if (summary.byDay.length > 0) {
+        console.log(chalk.bold('\n按日消耗'));
+        for (const day of summary.byDay) {
+          console.log(
+            chalk.dim(
+              `  ${day.date}  调用=${day.calls}  Token=${day.totalTokens}  费用=$${day.costUsd.toFixed(4)}`,
+            ),
+          );
+        }
+      }
     });
 
   const model = program.command('model').description('模型提供商管理');
