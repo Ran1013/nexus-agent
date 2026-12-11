@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Box, Plug, PlugZap, Plus, RefreshCw, Server, Sparkles, X } from 'lucide-react';
+import { BookOpen, Box, Plug, PlugZap, Plus, RefreshCw, Server, Sparkles, X } from 'lucide-react';
 import type { McpServerConfig, ProviderView } from '@nexus/protocol';
 import { inferModelVision } from '@nexus/protocol';
 import {
@@ -10,8 +10,9 @@ import {
   type ModelFormState,
 } from '../store/appStore';
 import { Button, EmptyState, Field, Panel } from '../components/ui';
+import { KnowledgePanel } from '../components/KnowledgePanel';
 
-type TabKey = 'models' | 'skills' | 'mcp';
+type TabKey = 'models' | 'skills' | 'mcp' | 'knowledge';
 
 function ProviderCard({ provider }: { provider: ProviderView }) {
   const testModel = useAppStore((s) => s.testModel);
@@ -272,6 +273,7 @@ export function CapabilitiesView() {
     { key: 'models', label: '模型', icon: Box, count: providers.length },
     { key: 'skills', label: '技能', icon: Sparkles, count: skills.length },
     { key: 'mcp', label: 'MCP', icon: Plug, count: mcpServers.length },
+    { key: 'knowledge', label: '知识库', icon: BookOpen },
   ];
 
   return (
@@ -382,6 +384,12 @@ export function CapabilitiesView() {
                 ))}
               </div>
             )}
+          </Panel>
+        ) : null}
+
+        {tab === 'knowledge' ? (
+          <Panel title="离线知识库（纯 TS BM25）">
+            <KnowledgePanel />
           </Panel>
         ) : null}
 

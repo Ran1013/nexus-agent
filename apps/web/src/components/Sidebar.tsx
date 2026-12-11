@@ -72,6 +72,11 @@ function SessionRow({ session }: { session: SessionSummary }) {
               [SSH]
             </span>
           ) : null}
+          {session.forkedFromSessionId ? (
+            <span className="mr-1" style={{ color: 'var(--app-accent)' }} title="分支会话">
+              [分支]
+            </span>
+          ) : null}
           {session.title || '未命名会话'}
         </div>
         <div className="truncate text-[11px] muted">

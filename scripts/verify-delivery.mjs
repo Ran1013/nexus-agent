@@ -92,6 +92,27 @@ const mockServer = http.createServer((req, res) => {
     } else if (hasToolResult) {
       send({ choices: [{ delta: { content: '已完成' } }] });
       send({ choices: [{ delta: {}, finish_reason: 'stop' }] });
+    } else if (lastUser.includes('知识库')) {
+      // 让内核调用 kb_search 去检索离线知识库，验证「Agent 自主检索」闭环
+      send({
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: 'call_kb',
+                  function: {
+                    name: 'kb_search',
+                    arguments: JSON.stringify({ query: '离线检索' }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      });
+      send({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] });
     } else if (lastUser.includes('技能')) {
       const markdown = '---\nname: verify-skill\ndescription: 交付自检技能\n---\n\n## 步骤\n1. 自检';
       send({
@@ -2611,6 +2632,273 @@ function v6Xlsx(sheets) {
 
 fs.rmSync(v6StateRoot, { recursive: true, force: true });
 fs.rmSync(v6Workspace, { recursive: true, force: true });
+
+// ============================ V7：会话分支 + 离线知识库 ============================
+const v7StateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v7-verify-state-'));
+const v7Workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v7-verify-ws-'));
+const v7Source = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v7-verify-src-'));
+const v7Outside = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v7-verify-outside-'));
+
+// 混合目录：PDF 文档 + 源码文件 + 指向根目录之外的符号链接
+fs.writeFileSync(path.join(v7Source, 'guide.ts'), 'export const offlineNote = "离线检索说明";\n');
+fs.writeFileSync(path.join(v7Source, 'report.pdf'), v6Pdf(['离线检索与增量同步说明']));
+fs.writeFileSync(path.join(v7Outside, 'secret.md'), '绝不该被索引的外部文件。');
+fs.symlinkSync(path.join(v7Outside, 'secret.md'), path.join(v7Source, 'escape.md'));
+
+/** 等待守护进程里的会话回到空闲。 */
+async function v7WaitIdle(sessionId, minMessages) {
+  for (let i = 0; i < 120; i += 1) {
+    const res = await fetch(`${base}/api/sessions/${sessionId}`, { headers: auth });
+    const view = await res.json();
+    if (view.status === 'idle' && view.messages.length >= minMessages) return view;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return null;
+}
+
+// V7-1：HTTP 会话分叉（原会话零改动）
+{
+  const created = await (
+    await fetch(`${base}/api/sessions`, {
+      method: 'POST',
+      headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'build', workspacePath: v7Workspace }),
+    })
+  ).json();
+  const sessionId = created.sessionId;
+  await fetch(`${base}/api/sessions/${sessionId}/submit`, {
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content: '我的密钥是 sk-abcdefghijklmnopqrstuvwx，请帮我分叉' }),
+  });
+  await v7WaitIdle(sessionId, 2);
+
+  const logPath = path.join(stateRoot, 'sessions', sessionId, 'log.jsonl');
+  const before = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : '';
+
+  const forkRes = await fetch(`${base}/api/sessions/${sessionId}/fork`, {
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  const forked = await forkRes.json();
+  const after = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : '';
+  check(
+    'V7 会话分叉成功且原会话零改动',
+    forkRes.status === 201 &&
+      forked.sessionId !== sessionId &&
+      forked.forkedFromSessionId === sessionId &&
+      after === before,
+    `status=${forkRes.status} 原会话变化=${after !== before}`,
+  );
+
+  // V7-2：Markdown 导出（脱敏 + attachment + nosniff）
+  const exportRes = await fetch(`${base}/api/sessions/${sessionId}/export`, { headers: auth });
+  const markdown = await exportRes.text();
+  const disposition = exportRes.headers.get('content-disposition') ?? '';
+  check(
+    'V7 Markdown 导出带 Content-Disposition: attachment 与 nosniff',
+    exportRes.status === 200 &&
+      (exportRes.headers.get('content-type') ?? '').includes('text/markdown') &&
+      exportRes.headers.get('x-content-type-options') === 'nosniff' &&
+      disposition.includes('attachment'),
+    `status=${exportRes.status}`,
+  );
+  check(
+    'V7 Markdown 导出结构完整且密钥已脱敏',
+    markdown.includes('# 会话复盘') &&
+      markdown.includes(sessionId) &&
+      !markdown.includes('sk-abcdefghijklmnopqrstuvwx') &&
+      markdown.includes('[REDACTED]'),
+  );
+}
+
+// V7-3：知识库创建 / 同步 / 增量同步 / 检索（走真实守护进程 HTTP）
+{
+  const createRes = await fetch(`${base}/api/kb`, {
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'V7 验证集合', rootPath: v7Source }),
+  });
+  const created = await createRes.json();
+  const collectionId = created?.collection?.id ?? '';
+  check(
+    'V7 知识库集合创建成功（PDF + 源码混合目录，符号链接被跳过）',
+    createRes.status === 201 &&
+      collectionId.startsWith('kb_') &&
+      created.collection.fileCount === 2 &&
+      created.sync.skipped === 1 &&
+      created.collection.warnings.join('\n').includes('符号链接'),
+    `files=${created?.collection?.fileCount} skipped=${created?.sync?.skipped}`,
+  );
+
+  const syncRes = await fetch(`${base}/api/kb/${collectionId}/sync`, {
+    method: 'POST',
+    headers: auth,
+  });
+  const synced = await syncRes.json();
+  check(
+    'V7 知识库增量同步：未变更文件复用旧切片',
+    syncRes.status === 200 && synced.unchanged === 2 && synced.added === 0,
+    `unchanged=${synced?.unchanged}`,
+  );
+
+  // 修改一个文件后再同步 → updated = 1
+  fs.writeFileSync(
+    path.join(v7Source, 'guide.ts'),
+    'export const offlineNote = "离线检索说明（已更新）";\n',
+  );
+  const resync = await (
+    await fetch(`${base}/api/kb/${collectionId}/sync`, { method: 'POST', headers: auth })
+  ).json();
+  check('V7 知识库增量同步：变更文件被重新切片', resync.updated === 1, `updated=${resync?.updated}`);
+
+  const cnRes = await fetch(`${base}/api/kb/search?q=${encodeURIComponent('离线检索')}`, {
+    headers: auth,
+  });
+  const cn = await cnRes.json();
+  check(
+    'V7 知识库 BM25 中文检索命中',
+    cnRes.status === 200 && cn.hits.length > 0 && cn.hits[0].relPath.length > 0,
+    `hits=${cn?.hits?.length}`,
+  );
+
+  const enRes = await fetch(`${base}/api/kb/search?q=offlineNote`, { headers: auth });
+  const en = await enRes.json();
+  check(
+    'V7 知识库 BM25 英文检索命中（camelCase 拆分）',
+    enRes.status === 200 && en.hits.length > 0 && en.hits[0].relPath === 'guide.ts',
+    `hits=${en?.hits?.length}`,
+  );
+
+  const escapeRes = await fetch(`${base}/api/kb/search?q=${encodeURIComponent('绝不该被索引')}`, {
+    headers: auth,
+  });
+  const escape = await escapeRes.json();
+  const escapedHits = (escape.hits ?? []).filter((hit) => hit.relPath === 'escape.md');
+  check(
+    'V7 符号链接逃逸文件绝不进入索引',
+    escapedHits.length === 0,
+    `escape.md 命中=${escapedHits.length}`,
+  );
+}
+
+// V7-4：Agent 在对话中自主调用 kb_search 并命中知识库片段
+{
+  const created = await (
+    await fetch(`${base}/api/sessions`, {
+      method: 'POST',
+      headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'chat', workspacePath: v7Workspace }),
+    })
+  ).json();
+  await fetch(`${base}/api/sessions/${created.sessionId}/submit`, {
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content: '请检索知识库里的离线检索说明' }),
+  });
+  const view = await v7WaitIdle(created.sessionId, 2);
+  const steps = (view?.messages ?? []).flatMap((m) => m.toolSteps ?? []);
+  const kbStep = steps.find((s) => s.name === 'kb_search');
+  check(
+    'V7 Agent 自主调用 kb_search 并命中知识库片段',
+    Boolean(kbStep) && String(kbStep?.content ?? '').includes('离线检索'),
+    `steps=${steps.map((s) => s.name).join(',')}`,
+  );
+}
+
+// V7-5：CLI 端到端（kb add / list / search + session export）
+{
+  const cliV7State = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v7-cli-state-'));
+  fs.mkdirSync(path.join(cliV7State, 'config'), { recursive: true });
+  fs.writeFileSync(
+    path.join(cliV7State, 'config', 'settings.json'),
+    JSON.stringify({
+      defaultProviderId: 'mock',
+      defaultModelId: 'mock-model',
+      defaultPermissionPreset: 'workspace-write',
+      stepBudget: 8,
+      seatbeltEnabled: false,
+      defaultMaxRounds: 50,
+    }),
+  );
+  const cliV7Entry = path.join(root, 'apps', 'cli', 'dist', 'index.js');
+  const cliV7Source = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v7-cli-src-'));
+  fs.writeFileSync(path.join(cliV7Source, 'note.md'), 'CLI 离线检索说明。\n');
+
+  const runCliV7 = (args) =>
+    new Promise((resolve) => {
+      execFile(
+        process.execPath,
+        [cliV7Entry, '--state-root', cliV7State, ...args],
+        { env: { ...process.env, NEXUS_HOME: cliV7State }, timeout: 60_000 },
+        (err, stdout, stderr) => {
+          resolve({
+            code: err && typeof err.code === 'number' ? err.code : 0,
+            stdout: String(stdout),
+            stderr: String(stderr),
+          });
+        },
+      );
+    });
+
+  const added = await runCliV7(['kb', 'add', 'CLI 集合', cliV7Source]);
+  const listed = await runCliV7(['kb', 'list']);
+  const searched = await runCliV7(['kb', 'search', 'CLI 离线检索']);
+  check(
+    'V7 CLI kb add / list / search 端到端可用',
+    added.code === 0 &&
+      listed.code === 0 &&
+      listed.stdout.includes('CLI 集合') &&
+      searched.code === 0 &&
+      searched.stdout.includes('note.md'),
+    `added=${added.code} listed=${listed.code} searched=${searched.code}`,
+  );
+
+  // 用 CLI 守护进程的 HTTP 接口建会话，再导出
+  const connection = JSON.parse(
+    fs.readFileSync(path.join(cliV7State, 'daemon.json'), 'utf8'),
+  );
+  const cliBase = `http://127.0.0.1:${connection.port}`;
+  const cliAuth = { Authorization: `Bearer ${connection.token}`, 'Content-Type': 'application/json' };
+  const session = await (
+    await fetch(`${cliBase}/api/sessions`, {
+      method: 'POST',
+      headers: cliAuth,
+      body: JSON.stringify({ mode: 'chat', workspacePath: cliV7Source }),
+    })
+  ).json();
+  const exported = await runCliV7(['session', 'export', session.sessionId]);
+  check(
+    'V7 CLI session export 输出脱敏 Markdown',
+    exported.code === 0 && exported.stdout.includes('# 会话复盘'),
+    `code=${exported.code}`,
+  );
+
+  const forked = await runCliV7(['session', 'fork', session.sessionId]);
+  check(
+    'V7 CLI session fork 创建分支会话',
+    forked.code === 0 && forked.stdout.includes('已创建分支会话'),
+    `code=${forked.code} stderr=${forked.stderr.slice(0, 120)}`,
+  );
+
+  await new Promise((resolve) => {
+    execFile(
+      process.execPath,
+      [cliV7Entry, '--state-root', cliV7State, 'daemon', 'stop'],
+      { env: { ...process.env, NEXUS_HOME: cliV7State }, timeout: 30_000 },
+      () => resolve(undefined),
+    );
+  });
+  fs.rmSync(cliV7State, { recursive: true, force: true });
+  fs.rmSync(cliV7Source, { recursive: true, force: true });
+}
+
+fs.rmSync(v7StateRoot, { recursive: true, force: true });
+fs.rmSync(v7Workspace, { recursive: true, force: true });
+fs.rmSync(v7Source, { recursive: true, force: true });
+fs.rmSync(v7Outside, { recursive: true, force: true });
+
 
 
 // 5. 停止守护进程

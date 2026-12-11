@@ -209,6 +209,10 @@ export interface AppState {
   ) => Promise<void>;
   discardDraft: (id: string) => Promise<void>;
   searchSessions: (query: string) => Promise<void>;
+  /** V7：从某条消息分叉出分支会话并切换过去。 */
+  forkFromMessage: (eventSeq: number) => Promise<void>;
+  /** V7：把当前会话导出为脱敏 Markdown 并触发本地下载。 */
+  exportCurrentSession: () => Promise<void>;
 }
 
 let toastSeq = 0;
@@ -529,6 +533,54 @@ export const useAppStore = create<AppState>((set, get) => {
         report(err);
       } finally {
         set({ busy: false });
+      }
+    },
+
+    async forkFromMessage(eventSeq) {
+      const sessionId = get().activeSessionId;
+      if (!sessionId) {
+        get().pushToast('error', '当前没有打开的会话');
+        return;
+      }
+      set({ busy: true });
+      try {
+        const forked = await api.forkSession(sessionId, { atEventSeq: eventSeq });
+        await get().refreshSessions();
+        set({
+          activeSessionId: forked.sessionId,
+          view: forked,
+          stream: null,
+          nav: 'chat',
+        });
+        connect(forked.sessionId);
+        get().pushToast('success', `已创建分支会话：${forked.sessionId}`);
+      } catch (err) {
+        report(err);
+      } finally {
+        set({ busy: false });
+      }
+    },
+
+    async exportCurrentSession() {
+      const sessionId = get().activeSessionId;
+      if (!sessionId) {
+        get().pushToast('error', '当前没有打开的会话');
+        return;
+      }
+      try {
+        const markdown = await api.exportSessionMarkdown(sessionId);
+        const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = `nexus-session-${sessionId}.md`;
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+        URL.revokeObjectURL(url);
+        get().pushToast('success', '已导出 Markdown 复盘报告');
+      } catch (err) {
+        report(err);
       }
     },
 

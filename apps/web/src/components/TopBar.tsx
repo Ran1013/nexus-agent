@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { LogOut, Moon, Sun } from 'lucide-react';
+import { Download, GitBranch, LogOut, Moon, Sun } from 'lucide-react';
 import { useAppStore } from '../store/appStore';
 
 const THEME_KEY = 'nexus.theme';
@@ -18,6 +18,8 @@ function initialTheme(): 'light' | 'dark' {
 export function TopBar() {
   const daemonVersion = useAppStore((s) => s.daemonVersion);
   const signOut = useAppStore((s) => s.signOut);
+  const view = useAppStore((s) => s.view);
+  const exportCurrentSession = useAppStore((s) => s.exportCurrentSession);
   const [theme, setTheme] = useState<'light' | 'dark'>(initialTheme);
 
   useEffect(() => {
@@ -48,7 +50,25 @@ export function TopBar() {
           daemon v{daemonVersion}
         </span>
       ) : null}
+      {view?.forkedFromSessionId ? (
+        <span
+          className="chip inline-flex items-center gap-1"
+          style={{ color: 'var(--app-accent)' }}
+          title={`分支自 ${view.forkedFromSessionId}`}
+        >
+          <GitBranch size={9} />
+          分支
+        </span>
+      ) : null}
       <div className="flex-1" />
+      <button
+        type="button"
+        className="btn btn-ghost px-2"
+        title="导出当前会话为脱敏 Markdown"
+        onClick={() => void exportCurrentSession()}
+      >
+        <Download size={14} />
+      </button>
       <button
         type="button"
         className="btn btn-ghost px-2"

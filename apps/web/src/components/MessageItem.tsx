@@ -1,5 +1,5 @@
 import type { AttachmentRef, MessageView } from '@nexus/protocol';
-import { Bot, Camera, Clock, Send, User } from 'lucide-react';
+import { Bot, Camera, Clock, GitBranch, Send, User } from 'lucide-react';
 import { useState } from 'react';
 import { formatClock } from '../lib/utils';
 import { Markdown } from './Markdown';
@@ -18,9 +18,12 @@ const ROLE_META: Record<MessageView['role'], { label: string; icon: typeof User 
 export function MessageItem({
   message,
   onRollback,
+  onFork,
 }: {
   message: MessageView;
   onRollback?: (checkpointId: string) => void;
+  /** V7：从这条消息分叉出分支会话。 */
+  onFork?: (eventSeq: number) => void;
 }) {
   const meta = ROLE_META[message.role];
   const Icon = meta.icon;
@@ -60,6 +63,18 @@ export function MessageItem({
               <Send size={9} />
               飞书
             </span>
+          ) : null}
+          {onFork && message.eventSeq !== undefined ? (
+            <button
+              type="button"
+              className="chip inline-flex items-center gap-1"
+              style={{ color: 'var(--app-accent)' }}
+              title="从这条消息分叉出新的分支会话"
+              onClick={() => onFork(message.eventSeq as number)}
+            >
+              <GitBranch size={9} />
+              从此分支
+            </button>
           ) : null}
           {message.checkpointId && onRollback ? (
             <button

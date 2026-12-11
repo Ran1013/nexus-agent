@@ -22,6 +22,7 @@ export function ChatView() {
   const changesOpen = useAppStore((s) => s.changesDrawerOpen);
   const closeChanges = useAppStore((s) => s.closeChangesDrawer);
   const openChanges = useAppStore((s) => s.openChangesDrawer);
+  const forkFromMessage = useAppStore((s) => s.forkFromMessage);
 
   /** 从消息气泡的「回滚到此轮前」入口打开抽屉并直接定位到该检查点的差异预览。 */
   const openChangesForCheckpoint = (checkpointId: string): void => {
@@ -81,6 +82,7 @@ export function ChatView() {
                 key={message.id}
                 message={message}
                 onRollback={openChangesForCheckpoint}
+                onFork={forkFromMessage}
               />
             ))}
           </div>

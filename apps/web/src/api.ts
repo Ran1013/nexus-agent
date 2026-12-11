@@ -27,6 +27,9 @@ import type {
   TestModelRequest,
   UsageSummaryResponse,
   WebToolsConfigView,
+  KnowledgeCollection,
+  KnowledgeSearchResponse,
+  KnowledgeSyncResult,
 } from '@nexus/protocol';
 
 export interface MemoryOverview {
@@ -133,6 +136,26 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const contentType = res.headers.get('content-type') ?? '';
   if (!contentType.includes('application/json')) return undefined as T;
   return (await res.json()) as T;
+}
+
+/** 带 Bearer 鉴权的纯文本请求（绝不把 token 拼进 URL）。 */
+async function requestText(path: string): Promise<string> {
+  const res = await fetch(path, { headers: authHeaders() });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => '');
+    throw new ApiError(detail.slice(0, 300) || `请求失败：HTTP ${res.status}`, res.status);
+  }
+  return await res.text();
+}
+
+/** 带 Bearer 鉴权的二进制请求（Blob 下载）。 */
+async function requestBlob(path: string): Promise<Blob> {
+  const res = await fetch(path, { headers: authHeaders() });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => '');
+    throw new ApiError(detail.slice(0, 300) || `请求失败：HTTP ${res.status}`, res.status);
+  }
+  return await res.blob();
 }
 
 export interface CronCreateBody {
@@ -404,6 +427,52 @@ export const api = {
     );
     if (!res.ok) throw new ApiError(`提取文本读取失败：HTTP ${res.status}`, res.status);
     return (await res.json()) as AttachmentTextView;
+  },
+
+  /* --------------------------- V7 会话分支与知识库 --------------------------- */
+
+  /** V7：会话分叉。 */
+  forkSession: (
+    sessionId: string,
+    body: { atMessageIndex?: number; atEventSeq?: number; title?: string } = {},
+  ) =>
+    request<SessionView>(`/api/sessions/${encodeURIComponent(sessionId)}/fork`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  /** V7：导出会话为脱敏 Markdown（纯文本）。 */
+  exportSessionMarkdown: (sessionId: string) =>
+    requestText(`/api/sessions/${encodeURIComponent(sessionId)}/export`),
+
+  /** V7：导出并下载为 Blob（本地保存 .md）。 */
+  exportSessionBlob: (sessionId: string) =>
+    requestBlob(`/api/sessions/${encodeURIComponent(sessionId)}/export`),
+
+  /** V7：列出知识库集合。 */
+  listKnowledge: () => request<{ collections: KnowledgeCollection[] }>('/api/kb'),
+
+  /** V7：新建知识库集合。 */
+  createKnowledge: (body: { name: string; rootPath: string; sync?: boolean }) =>
+    request<{ collection: KnowledgeCollection; sync?: KnowledgeSyncResult }>('/api/kb', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  /** V7：增量同步知识库集合。 */
+  syncKnowledge: (id: string) =>
+    request<KnowledgeSyncResult>(`/api/kb/${encodeURIComponent(id)}/sync`, { method: 'POST' }),
+
+  /** V7：删除知识库集合。 */
+  deleteKnowledge: (id: string) =>
+    request<{ ok: boolean }>(`/api/kb/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  /** V7：检索知识库。 */
+  searchKnowledge: (params: { query: string; collectionId?: string; topK?: number }) => {
+    const search = new URLSearchParams({ q: params.query });
+    if (params.collectionId) search.set('collectionId', params.collectionId);
+    if (params.topK !== undefined) search.set('topK', String(params.topK));
+    return request<KnowledgeSearchResponse>(`/api/kb/search?${search.toString()}`);
   },
 
   getWebTools: () => request<WebToolsConfigView>('/api/web-tools'),
