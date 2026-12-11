@@ -256,6 +256,10 @@ export class SubagentManager {
           providerId: parent.providerId ?? null,
           modelId: parent.modelId ?? null,
         },
+        // V5：子 Agent 用量统一记入账本（归属父会话）
+        onUsage: async (usage) => {
+          await this.options.onUsage?.(usage, child.id);
+        },
         registry: this.options.tools,
         approval,
         questions,

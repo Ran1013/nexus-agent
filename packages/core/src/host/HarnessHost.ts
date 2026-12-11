@@ -37,6 +37,10 @@ import { AgentLoop } from '../loop/AgentLoop.js';
 import { SystemPromptAssembler, type SkillCatalogEntry } from '../loop/SystemPromptAssembler.js';
 import { compactSession } from '../loop/Compactor.js';
 import { ModelRouter } from '../llm/ModelRouter.js';
+import { UsageLedger } from '../usage/UsageLedger.js';
+import { BudgetGuard, sumBudgetExtensions } from '../usage/BudgetGuard.js';
+import { estimateUsageCost } from '../usage/pricing.js';
+import { registerBudgetCommand } from '../commands/budgetCommands.js';
 import { Session } from './Session.js';
 import { SlashCommandRegistry, type HostFacade, type SlashCommandContext } from '../commands/types.js';
 import { registerBasicCommands } from '../commands/basicCommands.js';
@@ -69,6 +73,7 @@ import {
   type AttachmentRef,
   type FeishuChannelConfig,
   type MessageOrigin,
+  type SessionBudgetSnapshot,
 } from '@nexus/protocol';
 import type { FeishuTransport } from '../channels/feishu/FeishuTransport.js';
 import { FeishuChannelPlugin } from '../plugins/builtin/feishuChannelPlugin.js';
@@ -152,6 +157,12 @@ export class HarnessHost implements HostFacade {
   readonly workspaceDiff: WorkspaceDiffService;
   /** V5：多模型角色路由器（角色解析 + 429/5xx 故障自动回退）。 */
   readonly modelRouter: ModelRouter;
+  /** V5：Token / 费用账本（按月分片 JSONL）。 */
+  readonly usageLedger: UsageLedger;
+  /** V5：分级预算熔断器（80% 预警 + 100% 熔断）。 */
+  readonly budgetGuard: BudgetGuard;
+  /** V5：会话预算快照缓存（投影进会话视图）。 */
+  private readonly usageSnapshots = new Map<string, SessionBudgetSnapshot>();
 
   private readonly runtimes = new Map<string, SessionRuntime>();
   private readonly defaultWorkspaceRoot: string;
@@ -191,6 +202,17 @@ export class HarnessHost implements HostFacade {
       },
     });
 
+    this.usageLedger = new UsageLedger({
+      stateRoot: this.stateRoot,
+      getModelDescriptor: (providerId, modelId) => {
+        const provider = this.config.readProviders()[providerId];
+        return provider?.models.find((m) => m.id === modelId);
+      },
+    });
+    this.budgetGuard = new BudgetGuard({
+      getConfig: () => this.config.readSettings().budget,
+    });
+
     this.skillLoader = new SkillLoader({ stateRoot: this.stateRoot });
     this.channels = new ChannelManager({
       plugins: this.plugins,
@@ -223,6 +245,12 @@ export class HarnessHost implements HostFacade {
       },
       // V5：子 Agent 走角色路由（read-only → fast 槽位）
       modelRouter: this.modelRouter,
+      // V5：子 Agent 用量归属到父会话统一记账
+      onUsage: async (usage, childSessionId) => {
+        const child = this.runtimes.get(childSessionId)?.session;
+        if (!child) return;
+        await this.recordUsage(child, usage, 'subagent');
+      },
     });
     for (const tool of [...fileTools, bashTool, askUserTool, planSubmitTool, skillReadTool, spawnSubagentTool, goalManageTool]) {
       this.registry.register(tool);
@@ -231,6 +259,7 @@ export class HarnessHost implements HostFacade {
     registerPlanCommands(this.commands);
     this.registerGoalCommand();
     this.registerRollbackCommand();
+    this.registerBudgetCommand();
 
     this.goalDriver = new GoalDriver({
       runTurn: (sessionId, prompt) => this.runTurn(sessionId, prompt, 'goal'),
@@ -244,7 +273,7 @@ export class HarnessHost implements HostFacade {
       trigger: (task) => this.triggerCronTask(task),
     });
 
-    /* --------------------------- V2 记忆与复盘 --------------------------- */
+  /* --------------------------- V2 记忆与复盘 --------------------------- */
 
     this.memoryStore = new MemoryStore({ stateRoot: this.stateRoot });
     this.searchIndex = new SessionSearchIndex({ stateRoot: this.stateRoot });
@@ -274,6 +303,10 @@ export class HarnessHost implements HostFacade {
         const skill = this.skillLoader.get(name);
         if (!skill) return null;
         return fsp.readFile(skill.path, 'utf8').catch(() => null);
+      },
+      // V5：复盘用量计入账本（source = distill）
+      onUsage: async (usage, session) => {
+        await this.recordUsage(session, usage, 'distill');
       },
     });
 
@@ -594,6 +627,138 @@ export class HarnessHost implements HostFacade {
     }
     await this.runTurn(session.id, task.prompt, 'cron');
   }
+    /* --------------------------- V5 用量与预算 --------------------------- */
+
+  /**
+   * 记录一次 LLM 调用的用量到账本，并刷新会话预算快照。
+   *
+   * 铁律：账本只写元数据与 Token / 费用估算，**绝不**写入密钥、请求头或 Prompt 原文。
+   */
+  private async recordUsage(
+    session: Session,
+    usage: {
+      inputTokens?: number;
+      outputTokens?: number;
+      totalTokens?: number;
+      cacheReadTokens?: number;
+      cacheWriteTokens?: number;
+      providerId?: string;
+      modelId?: string;
+      role?: 'primary' | 'fast' | 'reasoning';
+      fallbackFrom?: string;
+      estimatedCostUsd?: number | null;
+    },
+    source: 'chat' | 'plan' | 'subagent' | 'compaction' | 'distill' | 'cron' | 'goal',
+  ): Promise<void> {
+    const providerId = usage.providerId ?? session.providerId ?? 'unknown';
+    const modelId = usage.modelId ?? session.modelId ?? 'unknown';
+    await this.usageLedger.record({
+      timestamp: new Date().toISOString(),
+      sessionId: session.id,
+      role: usage.role ?? 'primary',
+      source,
+      providerId,
+      modelId,
+      fallbackFrom: usage.fallbackFrom,
+      inputTokens: usage.inputTokens ?? 0,
+      outputTokens: usage.outputTokens ?? 0,
+      cacheReadTokens: usage.cacheReadTokens ?? 0,
+      cacheWriteTokens: usage.cacheWriteTokens ?? 0,
+      totalTokens:
+        usage.totalTokens ??
+        (usage.inputTokens ?? 0) +
+          (usage.outputTokens ?? 0) +
+          (usage.cacheReadTokens ?? 0) +
+          (usage.cacheWriteTokens ?? 0),
+      ...(usage.estimatedCostUsd === undefined ? {} : { estimatedCostUsd: usage.estimatedCostUsd }),
+    });
+    await this.refreshSessionUsage(session);
+  }
+
+  /** 估算一次调用的美元费用（用户自定义单价优先，其次内置价表）。 */
+  private estimateCallCost(usage: { providerId?: string; modelId?: string; inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number }): number | null {
+    if (!usage.modelId) return null;
+    const provider = usage.providerId ? this.config.readProviders()[usage.providerId] : undefined;
+    const descriptor = provider?.models.find((m) => m.id === usage.modelId);
+    return estimateUsageCost(
+      usage.modelId,
+      {
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        cacheReadTokens: usage.cacheReadTokens,
+        cacheWriteTokens: usage.cacheWriteTokens,
+      },
+      descriptor,
+    );
+  }
+
+  /** 汇总当前会话（含子 Agent）的用量。 */
+  private async sessionUsageTotals(session: Session) {
+    const childSessionIds = [...this.runtimes.values()]
+      .filter((rt) => rt.session.parentSessionId === session.id)
+      .map((rt) => rt.session.id);
+    return this.usageLedger.getSessionUsage(session.id, { childSessionIds });
+  }
+
+  /** 计算并缓存会话预算快照（同时推送 SSE 会话状态）。 */
+  private async refreshSessionUsage(session: Session): Promise<SessionBudgetSnapshot> {
+    const totals = await this.sessionUsageTotals(session);
+    const extensions = sumBudgetExtensions(session.events);
+    const dailyCostUsd = await this.usageLedger.getDailyCostUsd();
+    const snapshot = this.budgetGuard.evaluate({
+      sessionId: session.id,
+      sessionUsage: totals,
+      sessionExtensions: extensions,
+      dailyCostUsd,
+    });
+    this.usageSnapshots.set(session.id, snapshot);
+
+    // V5：80% 软告警（同一会话同一维度只提醒一次，防刷屏）
+    const gate = this.budgetGuard.checkBeforeCall({
+      sessionId: session.id,
+      sessionUsage: totals,
+      sessionExtensions: extensions,
+      dailyCostUsd,
+    });
+    if (gate.warning) {
+      session.emitRuntime({
+        type: 'runtime/budget-warning',
+        sessionId: session.id,
+        level: 'warning',
+        dimension: gate.warning.dimension,
+        ratio: gate.warning.ratio,
+        currentValue: gate.warning.currentValue,
+        limitValue: gate.warning.limitValue,
+        message: gate.warning.message,
+      });
+    }
+
+    session.emitRuntime({ type: 'runtime/session-state', sessionId: session.id, view: session.view() });
+    return snapshot;
+  }
+
+  /** 读取会话预算快照（无缓存时即时计算）。 */
+  async budgetSnapshot(session: Session): Promise<SessionBudgetSnapshot> {
+    const cached = this.usageSnapshots.get(session.id);
+    if (cached) return cached;
+    return this.refreshSessionUsage(session);
+  }
+
+  /** 内置 `/budget` 命令：查看预算 / 临时加额。 */
+  private registerBudgetCommand(): void {
+    registerBudgetCommand(this.commands, {
+      snapshot: async (ctx) => this.budgetSnapshot(ctx.session),
+      extend: async (ctx, extra) => {
+        await ctx.session.append({
+          type: 'budget/extended',
+          extraCostUsd: extra.extraCostUsd ?? 0,
+          extraTokens: extra.extraTokens ?? 0,
+        });
+        await this.refreshSessionUsage(ctx.session);
+      },
+    });
+  }
+
   /* --------------------------- 会话管理 --------------------------- */
 
   async createSession(options: {
@@ -664,6 +829,9 @@ export class HarnessHost implements HostFacade {
       type: 'permission/change',
       preset: settings.defaultPermissionPreset,
     });
+
+    // V5：会话视图投影本会话的预算快照
+    session.usageSnapshotProvider = () => this.usageSnapshots.get(id);
 
     const runtime = this.createRuntime(session);
     this.runtimes.set(id, runtime);
@@ -899,6 +1067,22 @@ export class HarnessHost implements HostFacade {
         providerId: session.providerId ?? null,
         modelId: session.modelId ?? null,
       },
+      // V5：预算闸门 + 用量记账（每次 LLM 调用前后）
+      beforeLlmCall: async () => {
+        const totals = await this.sessionUsageTotals(session);
+        const extensions = sumBudgetExtensions(session.events);
+        const dailyCostUsd = await this.usageLedger.getDailyCostUsd();
+        return this.budgetGuard.checkBeforeCall({
+          sessionId: session.id,
+          sessionUsage: totals,
+          sessionExtensions: extensions,
+          dailyCostUsd,
+        });
+      },
+      onUsage: async (usage) => {
+        await this.recordUsage(session, usage, resolveUsageSource(session, source));
+      },
+      estimateCost: (usage) => this.estimateCallCost(usage),
     });
     runtime.currentLoop = loop;
     try {
@@ -1157,6 +1341,9 @@ export class HarnessHost implements HostFacade {
         providerId: session.providerId ?? null,
         modelId: session.modelId ?? null,
       },
+      onUsage: async (usage) => {
+        await this.recordUsage(session, usage, 'compaction');
+      },
     });
   }
 
@@ -1307,6 +1494,17 @@ export class HarnessHost implements HostFacade {
       });
     }
   }
+}
+
+/** 轮次来源 → 用量账本来源。 */
+function resolveUsageSource(
+  session: Session,
+  source: 'user' | 'goal' | 'cron' | 'plugin',
+): 'chat' | 'plan' | 'cron' | 'goal' {
+  if (session.planMode === 'plan') return 'plan';
+  if (source === 'cron') return 'cron';
+  if (source === 'goal') return 'goal';
+  return 'chat';
 }
 
 export function buildProvider(provider: ProviderConfig): LlmProvider {

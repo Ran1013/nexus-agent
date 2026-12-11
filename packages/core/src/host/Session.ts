@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import type {
   PermissionPreset,
   RuntimeStreamEvent,
+  SessionBudgetSnapshot,
   SessionEnvironment,
   SessionEvent,
   SessionView,
@@ -46,6 +47,8 @@ export class Session {
   providerId: string | null;
   modelId: string | null;
   title: string;
+  /** V5：本会话预算快照提供者（由宿主注入，投影进会话视图）。 */
+  usageSnapshotProvider?: () => SessionBudgetSnapshot | undefined;
 
   private readonly emitter = new EventEmitter();
 
@@ -84,6 +87,8 @@ export class Session {
   }
 
   view(): SessionView {
-    return projectSessionView(this.id, this.events);
+    return projectSessionView(this.id, this.events, {
+      usageSummary: this.usageSnapshotProvider?.(),
+    });
   }
 }

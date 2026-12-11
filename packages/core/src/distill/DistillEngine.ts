@@ -49,7 +49,7 @@ export interface DistillEngineOptions {
   /** 读取某个已有技能的 SKILL.md 全文。 */
   readSkill: (name: string) => Promise<string | null>;
   /** V5：复盘用量回调（用于写入用量账本）。 */
-  onUsage?: (usage: LlmCallUsage) => void;
+  onUsage?: (usage: LlmCallUsage, session: Session) => void;
 }
 
 export type DistillMode = 'auto' | 'memory' | 'skill';
@@ -92,8 +92,9 @@ export class DistillEngine {
     const router = this.options.modelRouter;
     if (router) {
       // V5：复盘走 fast 槽位 + 故障自动回退。
-      const raw = await this.callRoutedModel(router, session, prompt);
-      const output = parseDistillOutput(raw);
+      const routed = await this.callRoutedModel(router, session, prompt);
+      this.options.onUsage?.(routed.usage, session);
+      const output = parseDistillOutput(routed.text);
       return this.applyProposals(session, output.proposals, mode);
     }
     const target = this.options.resolveAuxiliary() ?? this.options.resolveSessionModel(session);
@@ -109,7 +110,7 @@ export class DistillEngine {
     router: ModelRouter,
     session: Session,
     prompt: string,
-  ): Promise<string> {
+  ): Promise<{ text: string; usage: LlmCallUsage }> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 120_000);
     const usage: LlmCallUsage = {};
@@ -146,8 +147,7 @@ export class DistillEngine {
           usage.cacheWriteTokens = chunk.usage.cacheWriteTokens;
         }
       }
-      this.options.onUsage?.(usage);
-      return text;
+      return { text, usage };
     } finally {
       clearTimeout(timer);
     }

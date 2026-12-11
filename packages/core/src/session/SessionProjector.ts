@@ -118,7 +118,7 @@ function findLastIndex<T>(arr: T[], predicate: (item: T) => boolean): number {
 export function projectSessionView(
   sessionId: string,
   events: Ev[],
-  options?: { status?: SessionView['status'] },
+  options?: { status?: SessionView['status']; usageSummary?: SessionView['usageSummary'] },
 ): SessionView {
   const created = events.find(hasType('session/created'));
   const mode = created?.mode ?? 'chat';
@@ -351,6 +351,7 @@ export function projectSessionView(
     parentSessionId: created?.parentSessionId ?? null,
     environment,
     checkpoints: checkpoints.reverse(),
+    ...(options?.usageSummary ? { usageSummary: options.usageSummary } : {}),
   };
 }
 

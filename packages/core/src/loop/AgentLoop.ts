@@ -55,7 +55,16 @@ export interface AgentLoopOptions {
   /** V5：会话主模型（角色解析的 primary 兜底来源）。 */
   sessionPrimary?: { providerId: string | null; modelId: string | null };
   /** V5：每次 LLM 调用结束后的用量回调（用于写入用量账本）。 */
-  onUsage?: (usage: import('../llm/types.js').LlmCallUsage) => void;
+  onUsage?: (usage: import('../llm/types.js').LlmCallUsage) => void | Promise<void>;
+  /**
+   * V5：每次 LLM 调用**之前**的预算闸门。
+   *
+   * 返回 `allowed: false` 时立即优雅结束本轮（reason = 'budget_exhausted'），
+   * 保留全部历史消息、工具结果与工作区现场，绝不抛未捕获异常。
+   */
+  beforeLlmCall?: () => Promise<import('../usage/BudgetGuard.js').BudgetCallGate>;
+  /** V5：用量费用估算（命中用户自定义单价或内置价表）。 */
+  estimateCost?: (usage: import('../llm/types.js').LlmCallUsage) => number | null;
 }
 
 export interface TurnOutcome {
@@ -203,6 +212,64 @@ export class AgentLoop {
         }
         const tools = this.options.registry.toLlmTools(this.options.excludeTools ?? []);
 
+        // V5：预算闸门 —— 每次 LLM 调用之前检查，超限立即优雅结束本轮。
+        if (this.options.beforeLlmCall) {
+          const gate = await this.options.beforeLlmCall();
+          if (!gate.allowed) {
+            const exceeded = gate.exceeded;
+            const dimension = exceeded?.dimension ?? 'session_cost';
+            const currentValue = exceeded?.currentValue ?? 0;
+            const limitValue = exceeded?.limitValue ?? 0;
+            const ratio = exceeded?.ratio ?? 1;
+            const message =
+              exceeded?.message ?? '预算已用尽，本轮已暂停（历史消息与工作区现场全部保留）。';
+            await session.append({
+              type: 'budget/exceeded',
+              turnId,
+              dimension,
+              currentValue,
+              limitValue,
+              message,
+            });
+            this.emit({
+              type: 'runtime/budget-warning',
+              sessionId: session.id,
+              level: 'exceeded',
+              dimension,
+              ratio,
+              currentValue,
+              limitValue,
+              message,
+            });
+            await session.append({
+              type: 'assistant/message',
+              content: message,
+              toolCalls: [],
+            });
+            await session.append({
+              type: 'step/end',
+              turnId,
+              stepId,
+              index: stepIndex,
+              reason: 'budget_exhausted',
+            });
+            reason = 'budget_exhausted';
+            break;
+          }
+          if (gate.warning) {
+            this.emit({
+              type: 'runtime/budget-warning',
+              sessionId: session.id,
+              level: 'warning',
+              dimension: gate.warning.dimension,
+              ratio: gate.warning.ratio,
+              currentValue: gate.warning.currentValue,
+              limitValue: gate.warning.limitValue,
+              message: gate.warning.message,
+            });
+          }
+        }
+
         let text = '';
         let reasoning = '';
         const toolCalls: LlmToolCall[] = [];
@@ -213,6 +280,8 @@ export class AgentLoop {
           cacheReadTokens?: number;
           cacheWriteTokens?: number;
         } | undefined;
+        // V5：落盘用量时附带实际生效模型与估算费用
+        let usagePayload: import('@nexus/protocol').Usage | undefined;
         let sawToolUse = false;
         // V5：本次调用最终生效的模型（发生故障回退时会带上 fallbackFrom）
         let effectiveModel: {
@@ -274,14 +343,18 @@ export class AgentLoop {
             }
           }
           if (usage) {
-            this.options.onUsage?.({
+            const callUsage = {
               inputTokens: usage.inputTokens,
               outputTokens: usage.outputTokens,
               totalTokens: usage.totalTokens,
               cacheReadTokens: usage.cacheReadTokens,
               cacheWriteTokens: usage.cacheWriteTokens,
               ...effectiveModel,
-            });
+            };
+            const estimatedCostUsd = this.options.estimateCost?.(callUsage) ?? null;
+            const finalUsage = { ...callUsage, estimatedCostUsd };
+            await this.options.onUsage?.(finalUsage);
+            usagePayload = { ...usage, ...effectiveModel, estimatedCostUsd };
           }
         } catch (err) {
           error = (err as Error).message;
@@ -302,7 +375,7 @@ export class AgentLoop {
           reasoning: reasoning || undefined,
           toolCalls: toolCalls.map((c) => ({ id: c.id, name: c.name, args: c.args })),
           // V5：用量事件同时携带实际生效的模型与角色（发生回退时含 fallbackFrom）
-          usage: usage ? { ...usage, ...effectiveModel } : undefined,
+          usage: usagePayload,
         });
 
         if (reason === 'cancelled') {
