@@ -33,13 +33,57 @@ export function clearDaemonInfo(stateRoot: string): void {
   }
 }
 
-/** 进程是否存活。 */
+/**
+ * 写入「停止请求」标记文件。
+ *
+ * 为什么需要它：在受限环境里 `process.kill(pid)` 常常抛 `EPERM`（进程存在但当前
+ * 进程树无权向它发信号），此时单靠 SIGTERM 无法停止守护进程，会留下残留进程。
+ * 守护进程会轮询这个标记文件，发现后自行优雅退出。
+ */
+export function requestDaemonStop(stateRoot: string): boolean {
+  const file = nexusPaths(stateRoot).daemonStopFile;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `${Date.now()}\n`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 是否已经收到停止请求。 */
+export function isDaemonStopRequested(stateRoot: string): boolean {
+  try {
+    return fs.existsSync(nexusPaths(stateRoot).daemonStopFile);
+  } catch {
+    return false;
+  }
+}
+
+/** 清除停止请求标记（启动时必须调用，否则旧的标记会让新进程立刻退出）。 */
+export function clearDaemonStopRequest(stateRoot: string): void {
+  const file = nexusPaths(stateRoot).daemonStopFile;
+  try {
+    fs.rmSync(file);
+  } catch {
+    /* 文件不存在时忽略 */
+  }
+}
+
+/**
+ * 进程是否存活。
+ *
+ * 注意：`process.kill(pid, 0)` 抛 `EPERM` 表示**进程存在但当前用户无权向它发信号**
+ * （典型场景：守护进程由另一个用户 / 另一个沙箱会话启动）。
+ * 此时绝不能当成「已退出」——否则 `nexus daemon stop` 会直接跳过停止，
+ * 留下一个仍在监听端口的残留守护进程。
+ */
 export function isProcessAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
   }
 }
 

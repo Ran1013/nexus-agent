@@ -6,17 +6,28 @@ import {
   ApprovalDecisionRequestSchema,
   CreateSessionRequestSchema,
   CronUpsertSchema,
+  DraftAcceptRequestSchema,
+  FeishuChannelUpdateRequestSchema,
   McpServerUpsertSchema,
+  MemoryRollbackRequestSchema,
+  MemorySaveRequestSchema,
+  MemoryScopeSchema,
   PlanDecisionRequestSchema,
   ProviderUpsertRequestSchema,
   QuestionAnswerRequestSchema,
   SettingsSchema,
   SubmitRequestSchema,
   TestModelRequestSchema,
+  WebToolsTestRequestSchema,
+  WebToolsUpdateRequestSchema,
+  type FeishuChannelView,
   type ProviderView,
+  type WebToolsConfig,
+  type WebToolsConfigView,
 } from '@nexus/protocol';
 import type { HarnessHost } from '@nexus/core';
-import { SecretSealer } from '@nexus/core';
+import { NexusError, SecretSealer, effectiveProvider } from '@nexus/core';
+import type { PublicHttpClient } from '@nexus/core';
 import { createAuthMiddleware } from './auth.js';
 
 export interface AppOptions {
@@ -27,6 +38,11 @@ export interface AppOptions {
   /** Web 前端构建产物目录（存在则托管）。 */
   staticDir?: string;
   version?: string;
+  /**
+   * 注入的公网 HTTP 客户端（仅 `POST /api/web-tools/test` 使用）。
+   * 测试用它离线模拟 401 / 500 等错误状态码；生产环境留空即可。
+   */
+  webHttpClient?: PublicHttpClient;
 }
 
 function toProviderView(provider: {
@@ -58,6 +74,38 @@ function maskRecord(record: Record<string, string>): Record<string, string> {
 }
 
 /**
+ * 把联网配置转换为对外视图：**绝不返回明文 apiKey**。
+ *
+ * 安全红线（P0-1）：`writeWebConfig` 返回的是含明文密钥的 `WebToolsConfig`，
+ * 任何 HTTP 响应都不得直接回显它，只能经过本函数脱敏。
+ */
+export function toWebToolsView(config: WebToolsConfig): WebToolsConfigView {
+  return {
+    fetchEnabled: config.fetchEnabled,
+    searchEnabled: config.searchEnabled,
+    activeProvider: config.activeProvider,
+    providers: {
+      tavily: {
+        hasApiKey: Boolean(config.providers.tavily.apiKey),
+        maskedApiKey: SecretSealer.mask(config.providers.tavily.apiKey),
+      },
+      brave: {
+        hasApiKey: Boolean(config.providers.brave.apiKey),
+        maskedApiKey: SecretSealer.mask(config.providers.brave.apiKey),
+      },
+      bocha: {
+        hasApiKey: Boolean(config.providers.bocha.apiKey),
+        maskedApiKey: SecretSealer.mask(config.providers.bocha.apiKey),
+      },
+      duckduckgo: {
+        endpoint: config.providers.duckduckgo.endpoint ?? 'https://html.duckduckgo.com/html/',
+      },
+    },
+    effectiveSearchProvider: effectiveProvider(config),
+  };
+}
+
+/**
  * 合并「前端回传的掩码值」与「磁盘上的真实值」。
  *
  * GET /api/mcp 返回的是掩码（如 `***9999`），前端 / CLI 编辑保存时会把掩码原样回传；
@@ -81,6 +129,20 @@ function mergeSecretValues(
   return out;
 }
 
+/**
+ * 合并单个密钥：前端回传掩码值时保留磁盘上的真实密钥。
+ */
+function mergeSecretValue(
+  incoming: string | undefined,
+  existing: string | undefined,
+): string | undefined {
+  if (incoming === undefined) return existing;
+  if (existing !== undefined && (incoming === '***' || incoming === SecretSealer.mask(existing))) {
+    return existing;
+  }
+  return incoming;
+}
+
 export function createApp(options: AppOptions): Hono {
   const app = new Hono();
   const { host } = options;
@@ -99,6 +161,21 @@ export function createApp(options: AppOptions): Hono {
   /* --------------------------- 会话 --------------------------- */
 
   app.get('/api/sessions', (c) => c.json(host.listSessionSummaries()));
+
+  /* --------------------------- 跨会话检索 --------------------------- */
+
+  // 必须注册在 /api/sessions/:id 之前，否则会被动态路由吞掉
+  app.get('/api/sessions/search', async (c) => {
+    const query = (c.req.query('q') ?? '').trim();
+    if (!query) return c.json({ hits: [] });
+    const limitRaw = Number(c.req.query('limit') ?? 10);
+    const limit = Number.isFinite(limitRaw) ? limitRaw : 10;
+    const hits = await host.searchIndex.search(query, {
+      limit,
+      workspaceOnly: c.req.query('workspaceOnly') === 'true',
+    });
+    return c.json({ hits });
+  });
 
   app.post('/api/sessions', async (c) => {
     const body = CreateSessionRequestSchema.parse(await c.req.json().catch(() => ({})));
@@ -122,7 +199,13 @@ export function createApp(options: AppOptions): Hono {
     const session = host.getSession(c.req.param('id'));
     if (!session) return c.json({ error: '会话不存在' }, 404);
     const body = SubmitRequestSchema.parse(await c.req.json());
-    await host.submit(session.id, body.content);
+    // 附件 id 必须真实存在，否则直接报错（绝不静默吞掉用户上传的图片）
+    for (const id of body.attachmentIds) {
+      await host.attachmentStore.get(id);
+    }
+    await host.submit(session.id, body.content, {
+      attachmentIds: body.attachmentIds,
+    });
     return c.json({ ok: true });
   });
 
@@ -211,12 +294,14 @@ export function createApp(options: AppOptions): Hono {
   app.put('/api/models', async (c) => {
     const body = ProviderUpsertRequestSchema.parse(await c.req.json());
     const existing = host.config.readProviders()[body.id];
+    // 掩码回传保护：前端拿到的是 `***a1b2`，直接落盘会把真实密钥覆盖掉
+    const apiKey = mergeSecretValue(body.apiKey, existing?.apiKey);
     host.config.writeProvider({
       id: body.id,
       name: body.name,
       protocol: body.protocol,
       baseUrl: body.baseUrl,
-      apiKey: body.apiKey ?? existing?.apiKey,
+      apiKey,
       headers: body.headers ?? existing?.headers ?? {},
       models: (body.models ?? existing?.models ?? []).map((m) => ({
         id: m.id,
@@ -225,6 +310,7 @@ export function createApp(options: AppOptions): Hono {
         maxOutputTokens: m.maxOutputTokens,
         supportsTools: m.supportsTools ?? true,
         supportsReasoning: m.supportsReasoning ?? false,
+        supportsVision: m.supportsVision,
       })),
       enabled: body.enabled ?? existing?.enabled ?? true,
     });
@@ -299,8 +385,65 @@ export function createApp(options: AppOptions): Hono {
     return c.json({ ok: true, statuses: host.listMcpStatuses() });
   });
 
-  /* --------------------------- 技能与设置 --------------------------- */
+  /* --------------------------- 长期记忆与草稿 --------------------------- */
 
+  app.get('/api/memory', async (c) => {
+    const workspacePath = c.req.query('workspacePath') || undefined;
+    const layers = {
+      user: await host.memoryStore.read('user', workspacePath),
+      global: await host.memoryStore.read('global', workspacePath),
+      project: await host.memoryStore.read('project', workspacePath),
+    };
+    return c.json({ layers, knownProjects: await host.memoryStore.knownProjects() });
+  });
+
+  app.put('/api/memory', async (c) => {
+    const body = MemorySaveRequestSchema.parse(await c.req.json());
+    const document = await host.memoryStore.write(body.scope, body.content, {
+      workspaceRoot: body.workspacePath,
+    });
+    return c.json({ ok: true, document });
+  });
+
+  app.get('/api/memory/versions', async (c) => {
+    const scope = c.req.query('scope');
+    const parsed = MemoryScopeSchema.safeParse(scope);
+    if (!parsed.success) return c.json({ error: 'scope 参数非法' }, 400);
+    const workspacePath = c.req.query('workspacePath') || undefined;
+    const versions = await host.memoryStore.listVersions(parsed.data, workspacePath);
+    return c.json({ versions });
+  });
+
+  app.post('/api/memory/rollback', async (c) => {
+    const body = MemoryRollbackRequestSchema.parse(await c.req.json());
+    const document = await host.memoryStore.rollback(body.scope, body.versionId, body.workspacePath);
+    return c.json({ ok: true, document });
+  });
+
+  app.get('/api/drafts', async (c) => {
+    const status = c.req.query('status') ?? 'all';
+    const sessionId = c.req.query('sessionId');
+    const drafts = await host.draftStore.list(status === 'pending' ? 'pending' : 'all');
+    const filtered = sessionId ? drafts.filter((d) => d.sessionId === sessionId) : drafts;
+    const details = await Promise.all(filtered.map((d) => host.draftStore.detail(d)));
+    return c.json({ drafts: details });
+  });
+
+  app.post('/api/drafts/:id/accept', async (c) => {
+    const body = DraftAcceptRequestSchema.parse(await c.req.json().catch(() => ({})));
+    const result = await host.draftStore.accept(c.req.param('id'), {
+      content: body.content,
+      targetScope: body.targetScope,
+    });
+    return c.json({ ok: true, path: result.path, draft: result.draft });
+  });
+
+  app.post('/api/drafts/:id/discard', async (c) => {
+    const draft = await host.draftStore.discard(c.req.param('id'));
+    return c.json({ ok: true, draft });
+  });
+
+  /* --------------------------- 技能与设置 --------------------------- */
   app.get('/api/skills', async (c) => {
     const sessions = host.listSessions();
     const workspace = sessions[0]?.workspacePath;
@@ -352,6 +495,194 @@ export function createApp(options: AppOptions): Hono {
     return c.json({ ok: true });
   });
 
+  /* --------------------------- 图片附件 --------------------------- */
+
+  /**
+   * 上传图片附件。
+   * 同时兼容 JSON（base64）与 multipart/form-data 两种请求格式。
+   */
+  app.post('/api/attachments', async (c) => {
+    const contentType = c.req.header('content-type') ?? '';
+
+    if (contentType.includes('multipart/form-data')) {
+      const form = await c.req.formData();
+      const file = form.get('file');
+      if (!(file instanceof File)) {
+        return c.json({ error: '缺少 file 表单字段' }, 400);
+      }
+      const buffer = Buffer.from(await file.arrayBuffer());
+      const ref = await host.attachmentStore.save({
+        raw: buffer,
+        name: file.name,
+        mime: file.type,
+      });
+      return c.json(ref, 201);
+    }
+
+    const body = z
+      .object({
+        name: z.string().optional(),
+        mime: z.string().optional(),
+        base64: z.string().min(1),
+      })
+      .parse(await c.req.json().catch(() => ({})));
+    const payload = body.base64.includes(',')
+      ? body.base64.slice(body.base64.indexOf(',') + 1)
+      : body.base64;
+    let buffer: Buffer;
+    try {
+      buffer = Buffer.from(payload, 'base64');
+    } catch {
+      return c.json({ error: 'base64 内容非法' }, 400);
+    }
+    const ref = await host.attachmentStore.save({
+      raw: buffer,
+      name: body.name,
+      mime: body.mime,
+    });
+    return c.json(ref, 201);
+  });
+
+  /**
+   * 读取图片原始二进制。
+   * 安全红线：必须经过 Bearer 鉴权中间件；绝不把 token 拼进 URL Query。
+   */
+  app.get('/api/attachments/:id', async (c) => {
+    const ref = await host.attachmentStore.get(c.req.param('id'));
+    const buffer = await host.attachmentStore.readBytes(ref.id);
+    return c.body(buffer as unknown as ArrayBuffer, 200, {
+      'Content-Type': ref.mime,
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'private, max-age=86400',
+    });
+  });
+
+  /* --------------------------- 联网工具 --------------------------- */
+
+  app.get('/api/web-tools', (c) => {
+    const config = host.config.readWebConfig();
+    return c.json(toWebToolsView(config));
+  });
+
+  app.put('/api/web-tools', async (c) => {
+    const body = WebToolsUpdateRequestSchema.parse(await c.req.json());
+    const current = host.config.readWebConfig();
+    const next = host.config.writeWebConfig({
+      fetchEnabled: body.fetchEnabled ?? current.fetchEnabled,
+      searchEnabled: body.searchEnabled ?? current.searchEnabled,
+      activeProvider: body.activeProvider ?? current.activeProvider,
+      providers: {
+        tavily: {
+          apiKey: mergeSecretValue(
+            body.providers?.tavily?.apiKey,
+            current.providers.tavily.apiKey,
+          ),
+        },
+        brave: {
+          apiKey: mergeSecretValue(
+            body.providers?.brave?.apiKey,
+            current.providers.brave.apiKey,
+          ),
+        },
+        bocha: {
+          apiKey: mergeSecretValue(
+            body.providers?.bocha?.apiKey,
+            current.providers.bocha.apiKey,
+          ),
+        },
+        duckduckgo: {
+          endpoint:
+            body.providers?.duckduckgo?.endpoint ??
+            current.providers.duckduckgo.endpoint ??
+            'https://html.duckduckgo.com/html/',
+        },
+      },
+    });
+    // 安全红线：响应体只回传脱敏视图，绝不包含明文 apiKey
+    return c.json({ ok: true, config: toWebToolsView(next) });
+  });
+
+  app.post('/api/web-tools/test', async (c) => {
+    const body = WebToolsTestRequestSchema.parse(await c.req.json().catch(() => ({})));
+    const config = host.config.readWebConfig();
+    const provider = body.provider ?? effectiveProvider(config);
+    try {
+      const { WebSearchService } = await import('@nexus/core');
+      const service = new WebSearchService({ config, http: options.webHttpClient });
+      if (body.url) {
+        const { PublicHttpClient } = await import('@nexus/core');
+        const response = await (options.webHttpClient ?? new PublicHttpClient()).get({
+          url: body.url,
+          maxBytes: 65536,
+        });
+        return c.json({ ok: response.status < 400, status: response.status });
+      }
+      const result = await service.search(body.query ?? 'nexus agent', { provider });
+      return c.json({ ok: true, provider: result.provider, count: result.results.length });
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message }, 200);
+    }
+  });
+
+  /* --------------------------- 外部通道 --------------------------- */
+
+  app.get('/api/channels', (c) => {
+    const config = host.config.readChannelsConfig();
+    const view: FeishuChannelView = {
+      enabled: config.enabled,
+      domain: config.domain,
+      appId: config.appId,
+      hasAppSecret: Boolean(config.appSecret),
+      maskedAppSecret: SecretSealer.mask(config.appSecret),
+      allowedOpenIds: config.allowedOpenIds,
+      defaultWorkspacePath: config.defaultWorkspacePath,
+      notifyChatId: config.notifyChatId,
+      pushCronResults: config.pushCronResults,
+      pushGoalUpdates: config.pushGoalUpdates,
+    };
+    return c.json({ feishu: view, statuses: host.channels.listStatuses() });
+  });
+
+  app.put('/api/channels/feishu', async (c) => {
+    const body = FeishuChannelUpdateRequestSchema.parse(await c.req.json());
+    const current = host.config.readChannelsConfig();
+    host.config.writeChannelsConfig({
+      enabled: body.enabled ?? current.enabled,
+      domain: body.domain ?? current.domain,
+      appId: body.appId ?? current.appId,
+      appSecret: mergeSecretValue(body.appSecret, current.appSecret),
+      allowedOpenIds: body.allowedOpenIds ?? current.allowedOpenIds,
+      defaultWorkspacePath:
+        body.defaultWorkspacePath === undefined
+          ? current.defaultWorkspacePath
+          : body.defaultWorkspacePath,
+      notifyChatId:
+        body.notifyChatId === undefined ? current.notifyChatId : body.notifyChatId,
+      pushCronResults: body.pushCronResults ?? current.pushCronResults,
+      pushGoalUpdates: body.pushGoalUpdates ?? current.pushGoalUpdates,
+    });
+    // 配置变更后热重载连接
+    await host.channels.reload('feishu');
+    return c.json({ ok: true, statuses: host.channels.listStatuses() });
+  });
+
+  app.post('/api/channels/feishu/test', async (c) => {
+    const adapter = host.plugins.getChannels().find((ch) => ch.id === 'feishu');
+    if (!adapter) return c.json({ ok: false, error: '飞书通道未注册' }, 404);
+    const probe = (adapter as unknown as { probeAuth?: () => Promise<{ ok: boolean; botName?: string; error?: string }> })
+      .probeAuth;
+    if (!probe) {
+      // 适配器未暴露探测能力时退化为读取配置判断凭据是否齐全
+      const config = host.config.readChannelsConfig();
+      if (!config.appId || !config.appSecret) {
+        return c.json({ ok: false, error: 'App ID 或 App Secret 未配置' });
+      }
+      return c.json({ ok: true, botName: '（未探测）' });
+    }
+    const result = await probe.call(adapter);
+    return c.json(result);
+  });
+
   /* --------------------------- 静态资源 --------------------------- */
 
   if (options.staticDir) {
@@ -371,6 +702,10 @@ export function createApp(options: AppOptions): Hono {
   app.onError((err, c) => {
     if (err instanceof z.ZodError) {
       return c.json({ error: '参数校验失败', issues: err.issues }, 400);
+    }
+    // 内核已分类的错误：参数校验 / MemoryGuard 拦截 -> 400，资源不存在 -> 404
+    if (err instanceof NexusError) {
+      return c.json({ error: err.message }, err.status);
     }
     return c.json({ error: err.message }, 500);
   });

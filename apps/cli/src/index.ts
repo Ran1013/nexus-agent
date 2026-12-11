@@ -8,6 +8,7 @@ import { resolveStateRoot } from '@nexus/core';
 import { NexusClient } from './client.js';
 import { ensureDaemon, stopDaemon, readConnection, defaultStateRoot } from './daemonClient.js';
 import { runInteractive } from './tui.js';
+import { uploadLocalImages } from './images.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -81,13 +82,23 @@ async function main(): Promise<void> {
     .command('run')
     .description('单次非交互执行')
     .argument('<prompt...>', '要执行的指令')
-    .action(async (promptParts: string[]) => {
+    .option(
+      '-i, --image <path>',
+      '附带一张本地图片（可重复指定，最多 4 张）',
+      (value: string, previous: string[]) => [...previous, value],
+      [] as string[],
+    )
+    .action(async (promptParts: string[], options: { image?: string[] }) => {
       const client = await connect();
       const session = await client.createSession({
         mode: 'build',
         workspacePath: process.cwd(),
         title: '单次执行',
       });
+
+      // V3：先上传本地图片，拿到 attachmentIds 后连同文本一起提交
+      const attachmentIds = await uploadLocalImages(client, options.image ?? []);
+
       const controller = new AbortController();
       let failed = false;
       let sawActivity = false;
@@ -129,7 +140,7 @@ async function main(): Promise<void> {
         }
       })();
 
-      await client.submit(session.sessionId, promptParts.join(' '));
+      await client.submit(session.sessionId, promptParts.join(' '), attachmentIds);
       await stream;
       console.log('');
       process.exit(failed ? 1 : 0);
@@ -174,6 +185,91 @@ async function main(): Promise<void> {
       }
       console.log(chalk.green(`守护进程运行中：http://127.0.0.1:${connection.port}（pid=${connection.pid}）`));
     });
+
+  const channel = program.command('channel').description('外部通道（飞书机器人）管理');
+  channel
+    .command('status')
+    .description('查看飞书通道的开关、连接状态、白名单与绑定会话数')
+    .action(async () => {
+      const client = await connect();
+      const overview = await client.getChannels();
+      const feishu = overview.feishu;
+      const status = (overview.statuses as {
+        id: string;
+        state: string;
+        lastError?: string | null;
+        boundSessions?: number;
+      }[]).find((s) => s.id === 'feishu');
+      console.log(chalk.bold('飞书远程通道'));
+      console.log(`  开关：${feishu.enabled ? '已启用' : '未启用'}`);
+      console.log(`  域名：${feishu.domain}`);
+      console.log(`  App ID：${feishu.appId || '未配置'}`);
+      console.log(`  App Secret：${feishu.maskedAppSecret ?? '未配置'}`);
+      console.log(`  连接状态：${status?.state ?? 'unknown'}${status?.lastError ? `（${status.lastError}）` : ''}`);
+      console.log(`  白名单人数：${feishu.allowedOpenIds.length}`);
+      console.log(`  绑定会话数：${status?.boundSessions ?? 0}`);
+      if (feishu.allowedOpenIds.length > 0) {
+        console.log(chalk.dim(`  白名单：${feishu.allowedOpenIds.join(', ')}`));
+      }
+    });
+  channel
+    .command('feishu')
+    .description('配置飞书通道（凭据 / 白名单 / 开关 / 连通性测试）')
+    .option('--app-id <appId>', '飞书应用 App ID')
+    .option('--app-secret <secret>', '飞书应用 App Secret')
+    .option('--allow <openId...>', '白名单 open_id 列表')
+    .option('--domain <domain>', '域名（feishu / lark）')
+    .option('--notify-chat <chatId>', '主动推送目标 chat_id')
+    .option('--enable', '启用通道')
+    .option('--disable', '停用通道')
+    .option('--test', '测试连接并输出结果')
+    .action(
+      async (options: {
+        appId?: string;
+        appSecret?: string;
+        allow?: string[];
+        domain?: string;
+        notifyChat?: string;
+        enable?: boolean;
+        disable?: boolean;
+        test?: boolean;
+      }) => {
+        const client = await connect();
+        const current = (await client.getChannels()).feishu;
+        const patch: Record<string, unknown> = {};
+        if (options.appId !== undefined) patch['appId'] = options.appId;
+        if (options.appSecret !== undefined) patch['appSecret'] = options.appSecret;
+        if (options.allow !== undefined) patch['allowedOpenIds'] = options.allow;
+        if (options.domain !== undefined) patch['domain'] = options.domain;
+        if (options.notifyChat !== undefined) patch['notifyChatId'] = options.notifyChat;
+        if (options.enable) patch['enabled'] = true;
+        if (options.disable) patch['enabled'] = false;
+
+        if (Object.keys(patch).length > 0) {
+          await client.saveFeishuChannel(patch);
+          console.log(chalk.green('飞书通道配置已保存。'));
+        } else if (!options.test) {
+          console.log(
+            chalk.bold('飞书通道当前配置') +
+              `\n  开关：${current.enabled ? '已启用' : '未启用'}` +
+              `\n  域名：${current.domain}` +
+              `\n  App ID：${current.appId || '未配置'}` +
+              `\n  App Secret：${current.maskedAppSecret ?? '未配置'}` +
+              `\n  白名单：${current.allowedOpenIds.join(', ') || '（空）'}`,
+          );
+        }
+
+        if (options.test) {
+          const result = await client.testFeishuChannel();
+          if (result.ok) {
+            console.log(chalk.green(`连接成功${result.botName ? `：${result.botName}` : ''}`));
+          } else {
+            console.log(chalk.red(`连接失败：${result.error ?? '未知错误'}`));
+            process.exitCode = 1;
+          }
+        }
+      },
+    );
 
   const model = program.command('model').description('模型提供商管理');
   model
@@ -359,6 +455,112 @@ async function main(): Promise<void> {
       console.log(ok ? chalk.green('已触发执行。') : chalk.yellow('任务不存在。'));
     });
 
+  const memory = program.command('memory').description('三层长期记忆管理');
+  memory
+    .command('show')
+    .description('查看三层长期记忆')
+    .option('--project <dir>', '指定项目目录（用于读取项目私有记忆）')
+    .action(async (options: { project?: string }) => {
+      const client = await connect();
+      const overview = await client.listMemory(options.project);
+      const scopeLabel = { user: '用户档案', global: '全局记忆', project: '项目记忆' } as const;
+      for (const scope of ['user', 'global', 'project'] as const) {
+        const doc = overview.layers[scope];
+        console.log(
+          chalk.bold(`${scopeLabel[scope]}`) +
+            chalk.dim(`  ${doc.byteLength} 字节 / ${doc.limitBytes} 字节${doc.exceeded ? '（已超限，注入时会截断）' : ''}`),
+        );
+        console.log(doc.content.trim() || chalk.dim('（暂无内容）'));
+        console.log('');
+      }
+    });
+  memory
+    .command('versions')
+    .description('列出某层记忆的历史版本快照')
+    .argument('<scope>', 'user | global | project')
+    .option('--project <dir>', '指定项目目录')
+    .action(async (scope: 'user' | 'global' | 'project', options: { project?: string }) => {
+      const client = await connect();
+      const { versions } = await client.listMemoryVersions(scope, options.project);
+      if (versions.length === 0) {
+        console.log(chalk.yellow('该层还没有历史版本快照。'));
+        return;
+      }
+      for (const v of versions) {
+        console.log(chalk.bold(v.versionId) + chalk.dim(`  ${v.createdAt}  ${v.byteLength} 字节`));
+      }
+    });
+  memory
+    .command('rollback')
+    .description('回滚到指定历史版本')
+    .argument('<scope>', 'user | global | project')
+    .argument('<versionId>', '版本 ID')
+    .option('--project <dir>', '指定项目目录')
+    .action(async (scope: 'user' | 'global' | 'project', versionId: string, options: { project?: string }) => {
+      const client = await connect();
+      await client.rollbackMemory(scope, versionId, options.project);
+      console.log(chalk.green(`已回滚 ${scope} 到版本 ${versionId}。`));
+    });
+
+  const drafts = program.command('drafts').description('记忆 / 技能草稿管理');
+  drafts
+    .command('list')
+    .description('列出草稿')
+    .option('--status <status>', 'pending | all', 'all')
+    .action(async (options: { status: 'pending' | 'all' }) => {
+      const client = await connect();
+      const { drafts: list } = await client.listDrafts(options.status === 'pending' ? 'pending' : 'all');
+      if (list.length === 0) {
+        console.log(chalk.yellow('没有草稿。'));
+        return;
+      }
+      for (const d of list) {
+        console.log(
+          chalk.bold(d.id.slice(0, 8)) +
+            chalk.dim(`  [${d.kind === 'memory' ? d.scope : `skill:${d.skillName}`}] ${d.status}  ${d.title}`),
+        );
+      }
+    });
+  drafts
+    .command('accept')
+    .description('采纳草稿并落盘')
+    .argument('<id>', '草稿 ID')
+    .option('--scope <scope>', 'user | project（仅 Skill 草稿）')
+    .action(async (id: string, options: { scope?: 'user' | 'project' }) => {
+      const client = await connect();
+      const result = await client.acceptDraft(id, {
+        targetScope: options.scope === 'project' ? 'project' : options.scope === 'user' ? 'user' : undefined,
+      });
+      console.log(chalk.green(`已采纳草稿，落盘路径：${result.path}`));
+    });
+  drafts
+    .command('discard')
+    .description('丢弃草稿')
+    .argument('<id>', '草稿 ID')
+    .action(async (id: string) => {
+      const client = await connect();
+      await client.discardDraft(id);
+      console.log(chalk.green('草稿已丢弃。'));
+    });
+
+  const search = program
+    .command('search')
+    .description('跨会话关键词检索')
+    .argument('<query...>', '检索关键词')
+    .option('--limit <n>', '返回条数', '10')
+    .action(async (queryParts: string[], options: { limit: string }) => {
+      const client = await connect();
+      const { hits } = await client.searchSessions(queryParts.join(' '), Number(options.limit));
+      if (hits.length === 0) {
+        console.log(chalk.yellow('没有找到匹配的历史片段。'));
+        return;
+      }
+      for (const hit of hits) {
+        console.log(chalk.bold(hit.sessionId) + chalk.dim(`  ${hit.title}  ${hit.timestamp}`));
+        console.log(chalk.dim(`  ${hit.snippet}`));
+      }
+    });
+
   program.addHelpText(
     'after',
     `
@@ -369,6 +571,9 @@ async function main(): Promise<void> {
   nexus run "检查 TS 编译错误"    单次非交互执行
   nexus web                      打开本地 Web 工作台
   nexus daemon start|stop|status 守护进程管理
+  nexus memory show|versions|rollback  三层长期记忆
+  nexus drafts list|accept|discard      记忆 / 技能草稿审阅
+  nexus search <关键词>                   跨会话关键词检索
 `,
   );
 

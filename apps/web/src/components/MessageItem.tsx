@@ -1,9 +1,11 @@
 import type { MessageView } from '@nexus/protocol';
-import { Bot, Clock, User } from 'lucide-react';
+import { Bot, Clock, Send, User } from 'lucide-react';
+import { useState } from 'react';
 import { formatClock } from '../lib/utils';
 import { Markdown } from './Markdown';
 import { ReasoningBlock } from './ReasoningBlock';
 import { ToolStepsCard } from './ToolStepsCard';
+import { AttachmentImage, ImagePreview } from './AttachmentImage';
 
 const ROLE_META: Record<MessageView['role'], { label: string; icon: typeof User }> = {
   user: { label: '你', icon: User },
@@ -15,6 +17,8 @@ export function MessageItem({ message }: { message: MessageView }) {
   const meta = ROLE_META[message.role];
   const Icon = meta.icon;
   const isUser = message.role === 'user';
+  const [preview, setPreview] = useState<{ url: string; name: string } | null>(null);
+  const attachments = message.attachments ?? [];
 
   return (
     <article className="flex gap-3 px-4 py-3">
@@ -35,6 +39,16 @@ export function MessageItem({ message }: { message: MessageView }) {
           {message.source && message.source !== 'user' ? (
             <span className="chip">{message.source}</span>
           ) : null}
+          {message.origin?.channel === 'feishu' ? (
+            <span
+              className="chip inline-flex items-center gap-1"
+              style={{ color: 'var(--app-accent)' }}
+              title="来自飞书"
+            >
+              <Send size={9} />
+              飞书
+            </span>
+          ) : null}
         </div>
 
         <div
@@ -44,15 +58,35 @@ export function MessageItem({ message }: { message: MessageView }) {
             border: '1px solid var(--app-border)',
           }}
         >
+          {attachments.length > 0 ? (
+            <div className="mb-2 flex flex-wrap gap-2">
+              {attachments.map((attachment) => (
+                <AttachmentImage
+                  key={attachment.id}
+                  id={attachment.id}
+                  name={attachment.name}
+                  onPreview={(url, name) => setPreview({ url, name })}
+                />
+              ))}
+            </div>
+          ) : null}
           {message.content ? (
             <Markdown content={message.content} />
-          ) : (
+          ) : attachments.length === 0 ? (
             <p className="text-xs muted">（无文本输出）</p>
-          )}
+          ) : null}
           <ReasoningBlock reasoning={message.reasoning ?? ''} />
           <ToolStepsCard steps={message.toolSteps} />
         </div>
       </div>
+
+      {preview ? (
+        <ImagePreview
+          url={preview.url}
+          name={preview.name}
+          onClose={() => setPreview(null)}
+        />
+      ) : null}
     </article>
   );
 }

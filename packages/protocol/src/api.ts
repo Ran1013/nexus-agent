@@ -6,6 +6,7 @@ import {
   PlanStateSchema,
 } from './permissions.js';
 import { CronTaskSchema, ProviderViewSchema, SettingsSchema } from './config.js';
+import { AttachmentRefSchema, MessageOriginSchema } from './attachments.js';
 
 /* ---------------------------- 会话视图 ---------------------------- */
 
@@ -38,6 +39,10 @@ export const MessageViewSchema = z.object({
   reasoning: z.string().optional(),
   toolSteps: z.array(ToolStepViewSchema).default([]),
   source: z.enum(['user', 'goal', 'cron', 'plugin']).optional(),
+  /** V3：消息携带的图片附件。 */
+  attachments: z.array(AttachmentRefSchema).default([]),
+  /** V3：消息来源通道。 */
+  origin: MessageOriginSchema.optional(),
   timestamp: z.string(),
 });
 export type MessageView = z.infer<typeof MessageViewSchema>;
@@ -94,9 +99,19 @@ export const CreateSessionRequestSchema = z.object({
 });
 export type CreateSessionRequest = z.infer<typeof CreateSessionRequestSchema>;
 
-export const SubmitRequestSchema = z.object({
-  content: z.string().min(1),
-});
+/**
+ * 提交消息请求。
+ * 文本与附件至少一项非空（支持「只发图片不配文字」）。
+ */
+export const SubmitRequestSchema = z
+  .object({
+    content: z.string().default(''),
+    attachmentIds: z.array(z.string()).default([]),
+  })
+  .refine(
+    (v) => v.content.trim().length > 0 || v.attachmentIds.length > 0,
+    { message: 'content 与 attachmentIds 至少提供一项' },
+  );
 export type SubmitRequest = z.infer<typeof SubmitRequestSchema>;
 
 export const ApprovalDecisionRequestSchema = z.object({
@@ -132,6 +147,7 @@ export const ProviderUpsertRequestSchema = z.object({
         maxOutputTokens: z.number().int().optional(),
         supportsTools: z.boolean().optional(),
         supportsReasoning: z.boolean().optional(),
+        supportsVision: z.boolean().optional(),
       }),
     )
     .optional(),

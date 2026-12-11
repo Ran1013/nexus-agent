@@ -1,19 +1,43 @@
 import type {
+  AttachmentRef,
   CronTask,
   CreateSessionRequest,
+  DraftDetail,
+  FeishuChannelView,
   HealthResponse,
   McpServerConfig,
   McpServerUpsert,
+  MemoryDocument,
+  MemoryScope,
+  MemoryVersion,
   PermissionPreset,
   ProviderView,
   ProviderUpsertRequest,
   RuntimeStreamEvent,
+  SessionSearchHit,
   SessionSummary,
   SessionView,
   Settings,
   SkillSummary,
   TestModelRequest,
+  WebToolsConfigView,
 } from '@nexus/protocol';
+
+export interface MemoryOverview {
+  layers: { user: MemoryDocument; global: MemoryDocument; project: MemoryDocument };
+  knownProjects: { projectHash: string; workspaceRoot: string; updatedAt: string | null }[];
+}
+
+/** 通道运行态（与内核 ChannelStatusSnapshot 对齐）。 */
+export interface ChannelStatusSnapshot {
+  id: string;
+  enabled: boolean;
+  state: 'disabled' | 'connecting' | 'connected' | 'error';
+  lastConnectedAt?: string | null;
+  lastError?: string | null;
+  boundSessions?: number;
+  recentRejectedSenders?: { senderId: string; name?: string; rejectedAt: string }[];
+}
 
 export const TOKEN_STORAGE_KEY = 'nexus.token';
 
@@ -106,10 +130,10 @@ export const api = {
   getSession: (sessionId: string) => request<SessionView>(`/api/sessions/${encodeURIComponent(sessionId)}`),
   deleteSession: (sessionId: string) =>
     request<void>(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }),
-  submit: (sessionId: string, content: string) =>
+  submit: (sessionId: string, content: string, attachmentIds: string[] = []) =>
     request<void>(`/api/sessions/${encodeURIComponent(sessionId)}/submit`, {
       method: 'POST',
-      body: JSON.stringify({ content }),
+      body: JSON.stringify({ content, attachmentIds }),
     }),
   stop: (sessionId: string) =>
     request<void>(`/api/sessions/${encodeURIComponent(sessionId)}/stop`, { method: 'POST' }),
@@ -175,6 +199,84 @@ export const api = {
   getSettings: () => request<Settings>('/api/settings'),
   updateSettings: (body: Partial<Settings>) =>
     request<Settings>('/api/settings', { method: 'PUT', body: JSON.stringify(body) }),
+
+  /* --------------------------- V2 记忆与草稿 --------------------------- */
+
+  listMemory: (workspacePath?: string) =>
+    request<MemoryOverview>(
+      `/api/memory${workspacePath ? `?workspacePath=${encodeURIComponent(workspacePath)}` : ''}`,
+    ),
+  saveMemory: (body: { scope: MemoryScope; content: string; workspacePath?: string }) =>
+    request<{ ok: boolean }>('/api/memory', { method: 'PUT', body: JSON.stringify(body) }),
+  listMemoryVersions: (scope: MemoryScope, workspacePath?: string) => {
+    const params = new URLSearchParams({ scope });
+    if (workspacePath) params.set('workspacePath', workspacePath);
+    return request<{ versions: MemoryVersion[] }>(`/api/memory/versions?${params.toString()}`);
+  },
+  rollbackMemory: (body: { scope: MemoryScope; versionId: string; workspacePath?: string }) =>
+    request<{ ok: boolean }>('/api/memory/rollback', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  listDrafts: (status: 'pending' | 'all' = 'all', sessionId?: string) => {
+    const params = new URLSearchParams({ status });
+    if (sessionId) params.set('sessionId', sessionId);
+    return request<{ drafts: DraftDetail[] }>(`/api/drafts?${params.toString()}`);
+  },
+  acceptDraft: (id: string, body: { content?: string; targetScope?: 'user' | 'project' }) =>
+    request<{ ok: boolean; path: string }>(`/api/drafts/${encodeURIComponent(id)}/accept`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  discardDraft: (id: string) =>
+    request<{ ok: boolean }>(`/api/drafts/${encodeURIComponent(id)}/discard`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  searchSessions: (query: string, limit = 10) => {
+    const params = new URLSearchParams({ q: query, limit: String(limit) });
+    return request<{ hits: SessionSearchHit[] }>(`/api/sessions/search?${params.toString()}`);
+  },
+
+  /* --------------------------- V3 图片与联网与通道 --------------------------- */
+
+  /** 上传图片附件（base64）。 */
+  uploadAttachment: (body: { name: string; mime?: string; base64: string }) =>
+    request<AttachmentRef>('/api/attachments', { method: 'POST', body: JSON.stringify(body) }),
+
+  /**
+   * 读取图片二进制。
+   * 必须带 Bearer 鉴权（绝不把 token 拼进 URL Query）。
+   */
+  fetchAttachmentBlob: async (id: string): Promise<Blob> => {
+    const res = await fetch(`/api/attachments/${encodeURIComponent(id)}`, {
+      headers: authHeaders(),
+    });
+    if (!res.ok) throw new ApiError(`图片读取失败：HTTP ${res.status}`, res.status);
+    return await res.blob();
+  },
+
+  getWebTools: () => request<WebToolsConfigView>('/api/web-tools'),
+  saveWebTools: (body: unknown) =>
+    request<{ ok: boolean }>('/api/web-tools', { method: 'PUT', body: JSON.stringify(body) }),
+  testWebTools: (body: { provider?: string; url?: string; query?: string }) =>
+    request<{ ok: boolean; error?: string; provider?: string; count?: number }>('/api/web-tools/test', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  getChannels: () =>
+    request<{ feishu: FeishuChannelView; statuses: ChannelStatusSnapshot[] }>('/api/channels'),
+  saveFeishuChannel: (body: unknown) =>
+    request<{ ok: boolean }>('/api/channels/feishu', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  testFeishuChannel: () =>
+    request<{ ok: boolean; botName?: string; error?: string }>('/api/channels/feishu/test', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
 };
 
 export interface SseHandlers {

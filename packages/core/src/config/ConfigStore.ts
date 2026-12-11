@@ -7,11 +7,15 @@ import {
   ModelsConfigFileSchema,
   ProviderConfigSchema,
   SettingsSchema,
+  FeishuChannelConfigSchema,
+  WebToolsConfigSchema,
   type CronTask,
+  type FeishuChannelConfig,
   type McpConfigFile,
   type ModelsConfigFile,
   type ProviderConfig,
   type Settings,
+  type WebToolsConfig,
 } from '@nexus/protocol';
 import { z } from 'zod';
 import { nexusPaths, type NexusPaths } from '../paths.js';
@@ -154,6 +158,78 @@ export class ConfigStore {
       };
     }
     writeJsonAtomic(this.paths.mcpFile, { mcpServers: servers });
+  }
+
+  /* ------------------------------- web -------------------------------- */
+
+  /** 读取联网工具配置（apiKey 已解密）。 */
+  readWebConfig(): WebToolsConfig {
+    const raw = readJsonIfExists(this.paths.webFile);
+    const parsed = WebToolsConfigSchema.parse(raw ?? {});
+    return {
+      ...parsed,
+      providers: {
+        tavily: {
+          apiKey: parsed.providers.tavily.apiKey
+            ? this.sealer.decrypt(parsed.providers.tavily.apiKey)
+            : undefined,
+        },
+        brave: {
+          apiKey: parsed.providers.brave.apiKey
+            ? this.sealer.decrypt(parsed.providers.brave.apiKey)
+            : undefined,
+        },
+        bocha: {
+          apiKey: parsed.providers.bocha.apiKey
+            ? this.sealer.decrypt(parsed.providers.bocha.apiKey)
+            : undefined,
+        },
+        duckduckgo: { endpoint: parsed.providers.duckduckgo.endpoint },
+      },
+    };
+  }
+
+  /** 写入联网工具配置（apiKey 全部加密落盘）。 */
+  writeWebConfig(config: WebToolsConfig): WebToolsConfig {
+    const parsed = WebToolsConfigSchema.parse(config);
+    const sealed = (value: string | undefined): string | undefined =>
+      value ? (isEncryptedSecret(value) ? value : this.sealer.encrypt(value)) : undefined;
+    writeJsonAtomic(this.paths.webFile, {
+      fetchEnabled: parsed.fetchEnabled,
+      searchEnabled: parsed.searchEnabled,
+      activeProvider: parsed.activeProvider,
+      providers: {
+        tavily: { apiKey: sealed(parsed.providers.tavily.apiKey) },
+        brave: { apiKey: sealed(parsed.providers.brave.apiKey) },
+        bocha: { apiKey: sealed(parsed.providers.bocha.apiKey) },
+        duckduckgo: { endpoint: parsed.providers.duckduckgo.endpoint },
+      },
+    });
+    return parsed;
+  }
+
+  /* ----------------------------- channels ----------------------------- */
+
+  /** 读取飞书通道配置（appSecret 已解密）。 */
+  readChannelsConfig(): FeishuChannelConfig {
+    const raw = readJsonIfExists(this.paths.channelsFile);
+    const parsed = FeishuChannelConfigSchema.parse(raw ?? {});
+    return {
+      ...parsed,
+      appSecret: parsed.appSecret ? this.sealer.decrypt(parsed.appSecret) : undefined,
+    };
+  }
+
+  /** 写入飞书通道配置（appSecret 加密落盘）。 */
+  writeChannelsConfig(config: FeishuChannelConfig): FeishuChannelConfig {
+    const parsed = FeishuChannelConfigSchema.parse(config);
+    const appSecret = parsed.appSecret
+      ? isEncryptedSecret(parsed.appSecret)
+        ? parsed.appSecret
+        : this.sealer.encrypt(parsed.appSecret)
+      : undefined;
+    writeJsonAtomic(this.paths.channelsFile, { ...parsed, appSecret });
+    return parsed;
   }
 
   /* ------------------------------- cron ------------------------------- */

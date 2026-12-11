@@ -1,7 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { CornerDownLeft, Square, Sparkles, Terminal } from 'lucide-react';
+import { CornerDownLeft, ImagePlus, Loader2, Square, Sparkles, Terminal, X } from 'lucide-react';
 import { useAppStore } from '../store/appStore';
 import { cn } from '../lib/utils';
+import { api } from '../api';
+
+/** 单条消息最多携带的图片数量（与服务端一致）。 */
+const MAX_IMAGES = 4;
+/** 单张图片上限 10 MB（与服务端一致）。 */
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+
+/** 待发送的图片（上传中 / 已上传）。 */
+interface PendingImage {
+  /** 本地预览用的 object URL。 */
+  previewUrl: string;
+  name: string;
+  mime: string;
+  /** 上传成功后得到的附件 id。 */
+  attachmentId?: string;
+  uploading: boolean;
+  error?: string;
+}
 
 const SLASH_COMMANDS: Array<{ name: string; description: string }> = [
   { name: '/new', description: '新建会话（可继续使用当前绑定目录）' },
@@ -30,7 +48,10 @@ export function Composer() {
   const [value, setValue] = useState('');
   const [menuIndex, setMenuIndex] = useState(0);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [pending, setPending] = useState<PendingImage[]>([]);
+  const [dragOver, setDragOver] = useState(false);
 
   const running = view?.status === 'running';
 
@@ -78,9 +99,89 @@ export function Composer() {
 
   const send = () => {
     const content = value.trim();
-    if (!content || running) return;
+    const uploading = pending.some((p) => p.uploading);
+    if ((!content && pending.length === 0) || running || uploading) return;
+    const attachmentIds = pending
+      .map((p) => p.attachmentId)
+      .filter((id): id is string => Boolean(id));
     setValue('');
-    void submit(content);
+    setPending([]);
+    void submit(content, attachmentIds);
+  };
+
+  /** 上传一张图片：先本地预览，再上传换取附件 id。 */
+  const uploadImage = async (file: File): Promise<void> => {
+    if (!file.type.startsWith('image/')) return;
+    if (file.size > MAX_IMAGE_BYTES) {
+      setPending((prev) => [
+        ...prev,
+        {
+          previewUrl: '',
+          name: file.name,
+          mime: file.type,
+          uploading: false,
+          error: `图片超过 10 MB 上限（${(file.size / 1024 / 1024).toFixed(1)} MB）`,
+        },
+      ]);
+      return;
+    }
+    if (pending.length >= MAX_IMAGES) {
+      setPending((prev) => [
+        ...prev,
+        {
+          previewUrl: '',
+          name: file.name,
+          mime: file.type,
+          uploading: false,
+          error: `单条消息最多携带 ${MAX_IMAGES} 张图片`,
+        },
+      ]);
+      return;
+    }
+
+    const previewUrl = URL.createObjectURL(file);
+    const entry: PendingImage = {
+      previewUrl,
+      name: file.name,
+      mime: file.type,
+      uploading: true,
+    };
+    setPending((prev) => [...prev, entry]);
+
+    try {
+      const base64 = await fileToBase64(file);
+      const ref = await api.uploadAttachment({ name: file.name, mime: file.type, base64 });
+      setPending((prev) =>
+        prev.map((p) =>
+          p === entry ? { ...p, uploading: false, attachmentId: ref.id } : p,
+        ),
+      );
+    } catch (err) {
+      setPending((prev) =>
+        prev.map((p) =>
+          p === entry ? { ...p, uploading: false, error: (err as Error).message } : p,
+        ),
+      );
+    }
+  };
+
+  /** 从剪贴板事件里挑出图片文件。 */
+  const pickImagesFromClipboard = (items: DataTransferItemList | null): void => {
+    if (!items) return;
+    for (const item of Array.from(items)) {
+      if (item.kind !== 'file') continue;
+      if (!item.type.startsWith('image/')) continue;
+      const file = item.getAsFile();
+      if (file) void uploadImage(file);
+    }
+  };
+
+  const removePending = (index: number): void => {
+    setPending((prev) => {
+      const target = prev[index];
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((_, i) => i !== index);
+    });
   };
 
   const applyItem = (item: MenuItem) => {
@@ -121,9 +222,67 @@ export function Composer() {
   };
 
   const disabled = !view;
+  const uploading = pending.some((p) => p.uploading);
 
   return (
-    <div className="relative border-t px-4 py-3" style={{ borderColor: 'var(--app-border)' }}>
+    <div
+      className={cn('relative border-t px-4 py-3', dragOver && 'bg-[var(--app-accent-soft)]')}
+      style={{ borderColor: 'var(--app-border)' }}
+      onDragOver={(event) => {
+        event.preventDefault();
+        setDragOver(true);
+      }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={(event) => {
+        event.preventDefault();
+        setDragOver(false);
+        for (const file of Array.from(event.dataTransfer.files)) {
+          void uploadImage(file);
+        }
+      }}
+    >
+      {pending.length > 0 ? (
+        <div className="mb-2 flex flex-wrap gap-2">
+          {pending.map((item, index) => (
+            <div
+              key={`${item.name}-${index}`}
+              className="relative h-16 w-16 overflow-hidden rounded-lg border"
+              style={{ borderColor: 'var(--app-border)' }}
+              title={item.error ?? item.name}
+            >
+              {item.previewUrl ? (
+                <img src={item.previewUrl} alt={item.name} className="h-full w-full object-cover" />
+              ) : (
+                <div
+                  className="flex h-full w-full items-center justify-center text-[10px] muted"
+                  style={{ background: 'var(--app-panel-2)' }}
+                >
+                  {item.error ? '失败' : ''}
+                </div>
+              )}
+              {item.uploading ? (
+                <span className="absolute inset-0 flex items-center justify-center bg-black/40">
+                  <Loader2 size={14} className="animate-spin text-white" />
+                </span>
+              ) : null}
+              <button
+                type="button"
+                className="absolute right-0.5 top-0.5 rounded-full bg-black/60 p-0.5 text-white"
+                onClick={() => removePending(index)}
+                aria-label={`移除 ${item.name}`}
+              >
+                <X size={11} />
+              </button>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {pending.some((p) => p.error) ? (
+        <p className="mb-2 text-[11px]" style={{ color: 'var(--app-danger)' }}>
+          {pending.find((p) => p.error)?.error}
+        </p>
+      ) : null}
       {menuOpen && items.length > 0 ? (
         <div
           className="panel scroll-thin absolute bottom-full left-4 right-4 z-10 mb-2 max-h-64 overflow-y-auto p-1 shadow-xl"
@@ -155,6 +314,28 @@ export function Composer() {
       ) : null}
 
       <div className="flex items-end gap-2">
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/png,image/jpeg,image/webp,image/gif"
+          multiple
+          className="hidden"
+          onChange={(event) => {
+            for (const file of Array.from(event.target.files ?? [])) {
+              void uploadImage(file);
+            }
+            event.target.value = '';
+          }}
+        />
+        <button
+          type="button"
+          className="btn shrink-0"
+          disabled={disabled || pending.length >= MAX_IMAGES}
+          title="添加图片（也可直接粘贴或拖拽）"
+          onClick={() => fileInputRef.current?.click()}
+        >
+          <ImagePlus size={13} />
+        </button>
         <textarea
           ref={textareaRef}
           className="textarea min-h-[44px] flex-1 resize-none"
@@ -170,6 +351,16 @@ export function Composer() {
           disabled={disabled}
           onChange={(event) => setValue(event.target.value)}
           onKeyDown={onKeyDown}
+          onPaste={(event) => {
+            // Ctrl/Cmd+V 粘贴截图
+            const items = event.clipboardData?.items ?? null;
+            const hasImage = items
+              ? Array.from(items).some((i) => i.kind === 'file' && i.type.startsWith('image/'))
+              : false;
+            if (!hasImage) return;
+            event.preventDefault();
+            pickImagesFromClipboard(items);
+          }}
         />
 
         {running ? (
@@ -186,7 +377,7 @@ export function Composer() {
           <button
             type="button"
             className="btn btn-primary shrink-0"
-            disabled={disabled || !value.trim()}
+            disabled={disabled || uploading || (!value.trim() && pending.length === 0)}
             onClick={send}
           >
             <CornerDownLeft size={13} />
@@ -196,4 +387,16 @@ export function Composer() {
       </div>
     </div>
   );
+}
+
+/** 读取文件为 base64（去掉 data URL 前缀）。 */
+async function fileToBase64(file: File): Promise<string> {
+  const buffer = await file.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
 }

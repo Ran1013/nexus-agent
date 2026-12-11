@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Box, Plug, PlugZap, Plus, RefreshCw, Server, Sparkles, X } from 'lucide-react';
 import type { McpServerConfig, ProviderView } from '@nexus/protocol';
+import { inferModelVision } from '@nexus/protocol';
 import {
   emptyModelForm,
   emptyMcpForm,
@@ -34,6 +35,11 @@ function ProviderCard({ provider }: { provider: ProviderView }) {
               baseUrl: provider.baseUrl,
               apiKey: '',
               models: provider.models.map((model) => model.id).join('\n'),
+              vision: Object.fromEntries(
+                provider.models
+                  .filter((model) => model.supportsVision !== undefined)
+                  .map((model) => [model.id, model.supportsVision as boolean]),
+              ),
             })
           }
         >
@@ -75,6 +81,11 @@ function ProviderCard({ provider }: { provider: ProviderView }) {
 }
 
 function ModelForm({ form, onChange }: { form: ModelFormState; onChange: (next: ModelFormState) => void }) {
+  const modelIds = form.models
+    .split(/[\n,]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+
   return (
     <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
       <Field label="ID">
@@ -130,6 +141,45 @@ function ModelForm({ form, onChange }: { form: ModelFormState; onChange: (next: 
           onChange={(event) => onChange({ ...form, models: event.target.value })}
         />
       </Field>
+
+      <div className="md:col-span-2">
+        <div className="mb-1 text-[11px] muted">
+          视觉识图 (Vision)：留空表示按模型名自动推断；可手动开关覆盖。
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {modelIds.length === 0 ? (
+            <span className="text-[11px] muted">（请先填写模型 ID）</span>
+          ) : (
+            modelIds.map((modelId) => {
+              const explicit = form.vision[modelId];
+              const auto = inferModelVision(modelId);
+              const enabled = explicit ?? auto;
+              return (
+                <label
+                  key={modelId}
+                  className="flex cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px]"
+                  style={{ borderColor: 'var(--app-border)' }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={enabled}
+                    onChange={(event) =>
+                      onChange({
+                        ...form,
+                        vision: { ...form.vision, [modelId]: event.target.checked },
+                      })
+                    }
+                  />
+                  <span className="font-mono">{modelId}</span>
+                  <span className="muted">
+                    {explicit === undefined ? `（自动推断：${auto ? '支持' : '不支持'}）` : ''}
+                  </span>
+                </label>
+              );
+            })
+          )}
+        </div>
+      </div>
     </div>
   );
 }

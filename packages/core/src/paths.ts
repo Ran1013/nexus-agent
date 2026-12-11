@@ -13,6 +13,8 @@ export function resolveStateRoot(explicit?: string): string {
 export interface NexusPaths {
   stateRoot: string;
   daemonFile: string;
+  /** 守护进程「文件级停止请求」标记文件（无需发信号权限即可优雅退出）。 */
+  daemonStopFile: string;
   secretsDir: string;
   localKeyFile: string;
   configDir: string;
@@ -25,12 +27,34 @@ export interface NexusPaths {
   spillDir: string;
   sessionsDir: string;
   sessionsIndexFile: string;
+  /** V2：三层长期记忆目录。 */
+  memoryDir: string;
+  /** V2：历史版本快照目录。 */
+  memoryVersionsDir: string;
+  userMemoryFile: string;
+  globalMemoryFile: string;
+  /** V2：项目私有记忆（按项目路径哈希隔离）。 */
+  projectsDir: string;
+  /** V2：草稿池。 */
+  draftsDir: string;
+  draftsFile: string;
+  /** V3：联网工具配置（apiKey 以 nx1: 密文落盘）。 */
+  webFile: string;
+  /** V3：外部通道配置（appSecret 以 nx1: 密文落盘）。 */
+  channelsFile: string;
+  /** V3：多模态图片附件仓库（受 PathFence 保护）。 */
+  attachmentsDir: string;
+  /** V3：通道运行态目录（受 PathFence 保护）。 */
+  channelsDataDir: string;
+  /** V3：飞书会话绑定表。 */
+  feishuBindingsFile: string;
 }
 
 export function nexusPaths(stateRoot: string): NexusPaths {
   return {
     stateRoot,
     daemonFile: path.join(stateRoot, 'daemon.json'),
+    daemonStopFile: path.join(stateRoot, 'daemon.stop'),
     secretsDir: path.join(stateRoot, 'secrets'),
     localKeyFile: path.join(stateRoot, 'secrets', 'local.key'),
     configDir: path.join(stateRoot, 'config'),
@@ -43,7 +67,29 @@ export function nexusPaths(stateRoot: string): NexusPaths {
     spillDir: path.join(stateRoot, 'spill'),
     sessionsDir: path.join(stateRoot, 'sessions'),
     sessionsIndexFile: path.join(stateRoot, 'sessions', 'index.json'),
+    memoryDir: path.join(stateRoot, 'memory'),
+    memoryVersionsDir: path.join(stateRoot, 'memory', 'versions'),
+    userMemoryFile: path.join(stateRoot, 'memory', 'USER.local.md'),
+    globalMemoryFile: path.join(stateRoot, 'memory', 'MEMORY.local.md'),
+    projectsDir: path.join(stateRoot, 'projects'),
+    draftsDir: path.join(stateRoot, 'drafts'),
+    draftsFile: path.join(stateRoot, 'drafts', 'drafts.json'),
+    webFile: path.join(stateRoot, 'config', 'web.json'),
+    channelsFile: path.join(stateRoot, 'config', 'channels.json'),
+    attachmentsDir: path.join(stateRoot, 'attachments'),
+    channelsDataDir: path.join(stateRoot, 'channels'),
+    feishuBindingsFile: path.join(stateRoot, 'channels', 'feishu-bindings.json'),
   };
+}
+
+/** 项目私有记忆目录（绝不写入业务代码仓库目录）。 */
+export function projectMemoryDir(stateRoot: string, projectHash: string): string {
+  return path.join(stateRoot, 'projects', projectHash);
+}
+
+/** 项目私有记忆文件。 */
+export function projectMemoryFile(stateRoot: string, projectHash: string): string {
+  return path.join(projectMemoryDir(stateRoot, projectHash), 'AGENTS.local.md');
 }
 
 export function sessionDir(stateRoot: string, sessionId: string): string {

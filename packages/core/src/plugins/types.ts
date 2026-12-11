@@ -3,12 +3,30 @@ import type { ToolDefinition } from '../tools/types.js';
 import type { SlashCommand } from '../commands/types.js';
 import type { Session } from '../host/Session.js';
 import type { TurnOutcome } from '../loop/AgentLoop.js';
+import type { ApprovalDecision } from '@nexus/protocol';
+import type { PendingApproval } from '../approval/ApprovalService.js';
 
 export type EnvironmentFactory = (workspaceRoot: string) => ExecutionEnvironment;
 
+/** 通道运行态快照。 */
+export interface ChannelStatusSnapshot {
+  id: string;
+  enabled: boolean;
+  state: 'disabled' | 'connecting' | 'connected' | 'error';
+  lastConnectedAt?: string | null;
+  lastError?: string | null;
+  boundSessions?: number;
+  recentRejectedSenders?: { senderId: string; name?: string; rejectedAt: string }[];
+}
+
+/** 审批裁决来源。 */
+export type ApprovalDecisionSource = 'local' | 'feishu' | 'system';
+
 /**
- * 消息通道适配器（v2 预留：飞书 / Telegram / IM 网关）。
- * v1 仅定义接口，不内置任何外部 IM 连接器。
+ * 消息通道适配器。
+ *
+ * V1 仅要求 `id` / `send` / `onMessage`；
+ * V3 追加了可选的生命周期与通知方法（向后兼容：实现方只需提供最小集合）。
  */
 export interface ChannelAdapter {
   readonly id: string;
@@ -16,6 +34,33 @@ export interface ChannelAdapter {
   send(sessionId: string, text: string): Promise<void>;
   /** 注册入站消息处理函数。 */
   onMessage?(handler: (sessionId: string, text: string) => Promise<void>): void;
+  /** V3：建立连接（长连接 / WebSocket）。 */
+  start?(): Promise<void>;
+  /** V3：断开连接并释放资源。 */
+  stop?(): Promise<void>;
+  /** V3：配置变更后热重载。 */
+  reload?(): Promise<void>;
+  /** V3：当前运行态。 */
+  status?(): ChannelStatusSnapshot;
+  /** V3：发起高危操作审批时推送交互卡片。 */
+  onApprovalAsked?(ctx: { session: Session; pending: PendingApproval }): Promise<void>;
+  /** V3：审批被裁决后同步闭合各端卡片。 */
+  onApprovalDecided?(ctx: {
+    session: Session;
+    approvalId: string;
+    decision: ApprovalDecision;
+    note?: string;
+    source?: ApprovalDecisionSource;
+  }): Promise<void>;
+  /** V3：轮次完成通知（含 Cron 与 /goal 自动续跑）。 */
+  onTurnCompleted?(ctx: {
+    session: Session;
+    turnId: string;
+    source: 'user' | 'goal' | 'cron' | 'plugin';
+    reason: string;
+    assistantText: string;
+    originChannel?: string;
+  }): Promise<void>;
 }
 
 export interface StepContextMessage {

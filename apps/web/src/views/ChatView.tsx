@@ -8,17 +8,29 @@ import { GoalBanner } from '../components/GoalBanner';
 import { MessageItem } from '../components/MessageItem';
 import { PlanCard } from '../components/PlanCard';
 import { QuestionCard } from '../components/QuestionCard';
+import { DraftCard } from '../components/DraftCard';
 import { EmptyState } from '../components/ui';
 
 export function ChatView() {
   const view = useAppStore((s) => s.view);
   const stream = useAppStore((s) => s.stream);
   const sseError = useAppStore((s) => s.sseError);
+  const drafts = useAppStore((s) => s.drafts);
+  const loadDrafts = useAppStore((s) => s.loadDrafts);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   const lastText = stream?.text ?? '';
   const lastReasoning = stream?.reasoning ?? '';
   const toolCount = stream?.tools.length ?? 0;
+
+  // 当前会话关联的待审草稿（内联草稿卡）
+  const inlineDrafts = drafts.filter(
+    (draft) => draft.status === 'pending' && (!view || !draft.sessionId || draft.sessionId === view.sessionId),
+  );
+
+  useEffect(() => {
+    void loadDrafts('pending');
+  }, [loadDrafts, view?.sessionId]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -66,6 +78,7 @@ export function ChatView() {
               content: stream.text,
               reasoning: stream.reasoning,
               toolSteps: stream.tools,
+              attachments: [],
               timestamp: new Date().toISOString(),
             }}
           />
@@ -74,6 +87,10 @@ export function ChatView() {
         <ApprovalCard />
         <PlanCard />
         <QuestionCard />
+
+        {inlineDrafts.map((draft) => (
+          <DraftCard key={draft.id} draft={draft} />
+        ))}
 
         {sseError ? (
           <div

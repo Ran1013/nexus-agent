@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { FolderPlus, MessageSquarePlus, Search, Trash2, X } from 'lucide-react';
 import type { SessionSummary } from '@nexus/protocol';
 import { useAppStore } from '../store/appStore';
@@ -128,9 +128,23 @@ export function Sidebar() {
   const sessions = useAppStore((s) => s.sessions);
   const createSession = useAppStore((s) => s.createSession);
   const busy = useAppStore((s) => s.busy);
+  const searchHits = useAppStore((s) => s.searchHits);
+  const searchSessions = useAppStore((s) => s.searchSessions);
+  const openSession = useAppStore((s) => s.openSession);
   const [query, setQuery] = useState('');
   const [showBuild, setShowBuild] = useState(false);
   const [workspacePath, setWorkspacePath] = useState('');
+
+  // 搜索防抖 250ms：本地过滤标题的同时，向后端请求对话正文检索
+  useEffect(() => {
+    const keyword = query.trim();
+    if (!keyword) {
+      void searchSessions('');
+      return;
+    }
+    const timer = window.setTimeout(() => void searchSessions(keyword), 250);
+    return () => window.clearTimeout(timer);
+  }, [query, searchSessions]);
 
   const filtered = useMemo(() => {
     const keyword = query.trim().toLowerCase();
@@ -192,7 +206,7 @@ export function Sidebar() {
           <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 muted" />
           <input
             className="input pl-7"
-            placeholder="搜索会话…"
+            placeholder="搜索会话标题或对话内容…"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
           />
@@ -200,6 +214,28 @@ export function Sidebar() {
       </div>
 
       <div className="scroll-thin flex-1 overflow-y-auto px-2 pb-3">
+        {query.trim() && searchHits.length > 0 ? (
+          <div className="mb-2">
+            <div className="px-2 py-1 text-[11px] font-medium uppercase tracking-wide muted">
+              对话正文命中 {searchHits.length} 条
+            </div>
+            <div className="flex flex-col gap-0.5">
+              {searchHits.map((hit, index) => (
+                <button
+                  key={`${hit.sessionId}-${hit.timestamp}-${index}`}
+                  type="button"
+                  className="rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--app-panel-2)]"
+                  onClick={() => void openSession(hit.sessionId)}
+                  title="跳转到该会话"
+                >
+                  <div className="truncate text-[12px] font-medium">{hit.title || hit.sessionId}</div>
+                  <div className="line-clamp-2 text-[11px] muted">{hit.snippet}</div>
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : null}
+
         {filtered.length === 0 ? (
           <p className="px-2 py-6 text-center text-xs muted">
             {query ? '没有匹配的会话' : '还没有会话，点击上方按钮开始。'}

@@ -8,7 +8,7 @@
  * 因此本脚本临时把 `workspace:*` 替换为本地包版本号执行 `npm install`，
  * 完成后立即还原 package.json，保证仓库内容始终保持 pnpm 规范写法。
  */
-import { readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, readdirSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -60,6 +60,12 @@ try {
     execFileSync('npm', ['rebuild', 'esbuild'], { cwd: root, stdio: 'inherit' });
   } catch {
     console.warn('[install-fallback] esbuild rebuild 失败，构建可能受影响');
+  }
+  // 仓库的规范锁文件是 pnpm-lock.yaml；npm 生成的 package-lock.json 必须清理掉，
+  // 否则交付自检会判定「存在冗余锁文件」。
+  for (const stale of ['package-lock.json', 'pnpm-lock.yaml.stale']) {
+    const file = path.join(root, stale);
+    if (existsSync(file)) rmSync(file, { force: true });
   }
 } finally {
   for (const [file, content] of originals) writeFileSync(file, content);

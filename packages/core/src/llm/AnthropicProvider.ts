@@ -262,7 +262,7 @@ export function toAnthropicMessages(conversation: LlmMessage[]): Record<string, 
 
     if (current.role === 'tool' || current.role === 'user') {
       const toolResults: Record<string, unknown>[] = [];
-      const texts: Record<string, unknown>[] = [];
+      const userBlocks: Record<string, unknown>[] = [];
       while (i < conversation.length) {
         const m = conversation[i];
         if (!m || (m.role !== 'tool' && m.role !== 'user')) break;
@@ -273,11 +273,21 @@ export function toAnthropicMessages(conversation: LlmMessage[]): Record<string, 
             content: m.content,
           });
         } else {
-          texts.push({ type: 'text', text: m.content });
+          // 同一条 user 消息内：图片块在前、文本块在后
+          for (const img of m.images ?? []) {
+            userBlocks.push({
+              type: 'image',
+              source: { type: 'base64', media_type: img.mime, data: img.base64 },
+            });
+          }
+          if (m.content || (m.images ?? []).length === 0) {
+            userBlocks.push({ type: 'text', text: m.content });
+          }
         }
         i += 1;
       }
-      out.push({ role: 'user', content: [...toolResults, ...texts] });
+      // tool_result 必须排在同组 user 消息内容块的最前面
+      out.push({ role: 'user', content: [...toolResults, ...userBlocks] });
       continue;
     }
 

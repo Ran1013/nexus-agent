@@ -17,6 +17,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.77.0",
     "@modelcontextprotocol/sdk": "^1.12.0",
     "@nexus/protocol": "workspace:*",
     "cron-parser": "^4.9.0",

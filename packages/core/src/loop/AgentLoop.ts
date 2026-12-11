@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import type { RuntimeStreamEvent } from '@nexus/protocol';
+import type { RuntimeStreamEvent, AttachmentRef, MessageOrigin } from '@nexus/protocol';
 import type { ExecutionEnvironment } from '../env/types.js';
 import type { PathFence } from '../sandbox/PathFence.js';
 import type { ApprovalService } from '../approval/ApprovalService.js';
 import type { QuestionService } from '../approval/QuestionService.js';
 import type { ToolRegistry } from '../tools/ToolRegistry.js';
-import type { LlmProvider, LlmStreamChunk, LlmToolCall } from '../llm/types.js';
-import { deriveModelMessages } from '../session/SessionProjector.js';
+import type { LlmProvider, LlmStreamChunk, LlmToolCall, LlmImagePart } from '../llm/types.js';
+import { deriveModelMessages, type ModelMessage } from '../session/SessionProjector.js';
 import type { Session } from '../host/Session.js';
 import {
   SystemPromptAssembler,
@@ -40,6 +40,12 @@ export interface AgentLoopOptions {
   /** 子 Agent 嵌套深度，0 表示顶层会话。 */
   depth?: number;
   seatbeltAvailable?: boolean;
+  /** V3：图片附件仓库（用于把历史附件水合为 Base64 视觉载荷）。 */
+  attachmentStore?: import('../attachments/AttachmentStore.js').AttachmentStore;
+  /** V3：当前会话模型是否支持视觉识图。 */
+  supportsVision?: boolean;
+  /** V3：当前会话模型 id（用于非视觉拦截提示）。 */
+  providerId?: string;
 }
 
 export interface TurnOutcome {
@@ -47,6 +53,34 @@ export interface TurnOutcome {
   reason: 'completed' | 'cancelled' | 'error' | 'budget_exhausted';
   error?: string;
   steps: number;
+  /** 本轮实际执行的工具调用总数（V2 复盘触发依据）。 */
+  toolCallCount: number;
+  /** 本轮触发来源：user / goal / cron / plugin。 */
+  source: TurnSource;
+  /** 子 Agent 嵌套深度，0 表示顶层会话。 */
+  depth: number;
+}
+
+/** 单轮执行的可选开关。 */
+export interface RunTurnOptions {
+  /**
+   * 是否把 prompt 作为 `user/message` 落盘。
+   * `/plan` 等场景由宿主先落盘用户原始输入，这里传 false 避免出现两条连续用户气泡。
+   */
+  recordUserMessage?: boolean;
+  /** V3：本轮消息携带的图片附件（已由宿主解析为元数据）。 */
+  attachments?: AttachmentRef[];
+  /** V3：消息来源通道。 */
+  origin?: MessageOrigin;
+}
+
+/** 非视觉模型下的友好拦截提示。 */
+export function nonVisionMessage(providerId: string, modelId: string): string {
+  return (
+    `当前模型（${providerId}/${modelId}）未开启或不支持视觉识图，无法查看你发送的图片。` +
+    '请通过 /model 切换到支持视觉的模型（如 GPT-4o、Claude Sonnet 4、Gemini、Qwen-VL 等），' +
+    '或在 Web「能力中心 → 模型」中开启该模型的「视觉识图」开关后重试。'
+  );
 }
 
 /**
@@ -79,7 +113,11 @@ export class AgentLoop {
   }
 
   /** 执行一个完整 Turn。 */
-  async runTurn(prompt: string, source: TurnSource = 'user'): Promise<TurnOutcome> {
+  async runTurn(
+    prompt: string,
+    source: TurnSource = 'user',
+    options: RunTurnOptions = {},
+  ): Promise<TurnOutcome> {
     const { session } = this.options;
     const turnId = randomUUID();
     const controller = new AbortController();
@@ -87,13 +125,35 @@ export class AgentLoop {
 
     const stepBudget = this.options.stepBudget ?? 24;
     let steps = 0;
+    let toolCallCount = 0;
     let reason: TurnOutcome['reason'] = 'completed';
     let error: string | undefined;
+    const depth = this.options.depth ?? 0;
 
     try {
       await session.append({ type: 'turn/start', turnId, prompt, source });
-      if (prompt) {
-        await session.append({ type: 'user/message', content: prompt, source });
+      if ((prompt || (options.attachments?.length ?? 0) > 0) && options.recordUserMessage !== false) {
+        await session.append({
+          type: 'user/message',
+          content: prompt,
+          source,
+          attachments: options.attachments ?? [],
+          origin: options.origin,
+        });
+      }
+
+      // V3 场景 A：当前消息携带图片，但会话模型不支持视觉识图。
+      // 不发起任何外部 LLM 请求，直接给出可执行的引导回复。
+      if ((options.attachments?.length ?? 0) > 0 && !this.options.supportsVision) {
+        await session.append({
+          type: 'assistant/message',
+          content: nonVisionMessage(
+            this.options.providerId ?? 'unknown',
+            this.options.model || 'unknown',
+          ),
+          toolCalls: [],
+        });
+        return { turnId, reason: 'completed', error: undefined, steps, toolCallCount, source, depth };
       }
 
       const systemPrompt = await this.buildSystemPrompt();
@@ -118,6 +178,10 @@ export class AgentLoop {
         steps += 1;
 
         const messages = deriveModelMessages(session.events);
+        // 只有确实存在图片附件时才走水合（纯文本会话不引入任何额外 await，保持热路径零开销）
+        if (messages.some((m) => m.role === 'user' && (m.attachments?.length ?? 0) > 0)) {
+          await this.hydrateAttachments(messages);
+        }
         if (this.options.plugins) {
           // 直接传入 messages 引用：插件在 onBeforeStep 中追加的临时上下文会真正送进本步请求
           await this.options.plugins.runBeforeStep({
@@ -144,6 +208,7 @@ export class AgentLoop {
                 content: m.content,
                 toolCallId: m.toolCallId,
                 toolCalls: m.toolCalls,
+                images: m.images,
               })),
               tools: tools.length > 0 ? tools : undefined,
               apiKey: undefined,
@@ -205,7 +270,7 @@ export class AgentLoop {
 
         if (sawToolUse && toolCalls.length > 0) {
           try {
-            await this.executeToolCalls(turnId, stepId, toolCalls, controller.signal, seenCalls);
+            toolCallCount += await this.executeToolCalls(turnId, stepId, toolCalls, controller.signal, seenCalls);
           } catch (err) {
             error = (err as Error).message;
             reason = 'error';
@@ -249,12 +314,52 @@ export class AgentLoop {
       if (this.options.plugins) {
         await this.options.plugins.runAfterTurn({
           session,
-          outcome: { turnId, reason, error, steps },
+          outcome: { turnId, reason, error, steps, toolCallCount, source, depth },
         });
       }
     }
 
-    return { turnId, reason, error, steps };
+    return { turnId, reason, error, steps, toolCallCount, source, depth };
+  }
+
+  /**
+   * 把消息里的图片附件水合为模型可用的图像载荷。
+   *
+   * - 支持视觉：读取二进制 → Base64 → 写入 `message.images`；
+   * - 不支持视觉：把历史图片降级为文本占位说明（场景 B），
+   *   保证中途切换到纯文本模型时历史会话仍可无缝继续。
+   */
+  private async hydrateAttachments(messages: ModelMessage[]): Promise<void> {
+    const store = this.options.attachmentStore;
+    if (!store) return;
+    const vision = this.options.supportsVision === true;
+
+    for (const message of messages) {
+      if (message.role !== 'user') continue;
+      const refs = message.attachments ?? [];
+      if (refs.length === 0) continue;
+
+      if (!vision) {
+        // 场景 B：历史图片降级为文本占位
+        const note = refs
+          .map((r) => `\n[历史图片附件: ${r.name} (${r.mime}), 当前纯文本模型已省略图像内容]`)
+          .join('');
+        message.content = `${message.content}${note}`;
+        message.attachments = [];
+        continue;
+      }
+
+      const images: LlmImagePart[] = [];
+      for (const ref of refs) {
+        try {
+          const payload = await store.readBase64(ref.id);
+          images.push({ mime: payload.mime, base64: payload.base64, name: ref.name });
+        } catch {
+          // 附件已丢失时跳过该图，不阻塞整轮对话
+        }
+      }
+      if (images.length > 0) message.images = images;
+    }
   }
 
   private handleChunk(
@@ -317,7 +422,7 @@ export class AgentLoop {
     toolCalls: LlmToolCall[],
     signal: AbortSignal,
     seenCalls: Set<string>,
-  ): Promise<void> {
+  ): Promise<number> {
     const { session } = this.options;
     const tasks = toolCalls.map(async (call) => {
       await session.append({
@@ -392,7 +497,6 @@ export class AgentLoop {
     });
 
     const settled = await Promise.all(tasks);
-
     // 重复调用检测：同一轮内完全相同的工具调用出现两次即提醒
     for (const { call } of settled) {
       const key = `${call.name}:${JSON.stringify(call.args)}`;
@@ -406,6 +510,8 @@ export class AgentLoop {
       }
       seenCalls.add(key);
     }
+
+    return settled.length;
   }
 
   private async buildSystemPrompt(): Promise<string> {

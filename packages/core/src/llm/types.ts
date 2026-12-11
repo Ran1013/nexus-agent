@@ -4,11 +4,20 @@ export interface LlmToolCall {
   args: Record<string, unknown>;
 }
 
+/** 图片内容块（送入模型前的 Base64 载荷）。 */
+export interface LlmImagePart {
+  mime: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+  base64: string;
+  name?: string;
+}
+
 export interface LlmMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
   toolCallId?: string;
   toolCalls?: LlmToolCall[];
+  /** 仅 user 消息可携带图片。 */
+  images?: LlmImagePart[];
 }
 
 export interface LlmToolDefinition {

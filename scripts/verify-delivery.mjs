@@ -2,8 +2,9 @@
  * 交付前自检脚本：验证 Web 静态托管、鉴权、参考目录零污染、测试不污染真实 ~/.nexus-agent。
  * 用法：node scripts/verify-delivery.mjs
  */
-import { spawn } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -35,6 +36,112 @@ function decryptSecret(stateRootDir, payload) {
     decipher.final(),
   ]).toString('utf8');
 }
+
+// 0. 启动本地 mock 模型服务：让 Agent 真正调用 propose_memory / propose_skill 工具，
+//    从而端到端验证「草稿 → 用户确认 → 落盘」闭环。
+const mockState = { lastRequest: null, requests: [] };
+// 守护进程端口在启动后才确定；mock 服务的 web_fetch 用例需要它，故用引用传递。
+const daemonPortRef = { port: 0 };
+const mockServer = http.createServer((req, res) => {
+  if (!req.url?.includes('/chat/completions')) {
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end('{}');
+    return;
+  }
+  let body = '';
+  req.on('data', (chunk) => {
+    body += chunk;
+  });
+  req.on('end', () => {
+    let messages = [];
+    try {
+      messages = JSON.parse(body).messages ?? [];
+    } catch {
+      messages = [];
+    }
+    mockState.lastRequest = messages;
+    mockState.requests.push(messages);
+    const hasToolResult = messages.some((m) => m.role === 'tool');
+    const lastUser = [...messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    const send = (payload) => res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    if (lastUser.includes('联网')) {
+      // 让内核调用 web_fetch 去抓本机守护进程地址，验证 SSRF 硬拦截
+      send({
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: 'call_fetch',
+                  function: {
+                    name: 'web_fetch',
+                    arguments: JSON.stringify({
+                      url: `http://127.0.0.1:${daemonPortRef.port}/api/health`,
+                    }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      });
+      send({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] });
+    } else if (hasToolResult) {
+      send({ choices: [{ delta: { content: '已完成' } }] });
+      send({ choices: [{ delta: {}, finish_reason: 'stop' }] });
+    } else if (lastUser.includes('技能')) {
+      const markdown = '---\nname: verify-skill\ndescription: 交付自检技能\n---\n\n## 步骤\n1. 自检';
+      send({
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: 'call_skill',
+                  function: {
+                    name: 'propose_skill',
+                    arguments: JSON.stringify({ skillName: 'verify-skill', markdown }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      });
+      send({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] });
+    } else {
+      send({
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: 'call_memory',
+                  function: {
+                    name: 'propose_memory',
+                    arguments: JSON.stringify({
+                      scope: 'global',
+                      content: '交付自检写入的记忆',
+                      reason: '交付自检',
+                    }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      });
+      send({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] });
+    }
+    res.end('data: [DONE]\n\n');
+  });
+});
+await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+const mockPort = mockServer.address().port;
 
 // 1. 启动守护进程（带 Web 静态目录）
 const entry = path.join(root, 'apps', 'cli', 'dist', 'daemon-entry.js');
@@ -68,6 +175,7 @@ check('守护进程启动并响应 /api/health', health);
 const info = JSON.parse(fs.readFileSync(path.join(stateRoot, 'daemon.json'), 'utf8'));
 const base = `http://127.0.0.1:${info.port}`;
 const auth = { Authorization: `Bearer ${info.token}` };
+daemonPortRef.port = info.port;
 
 // 2. Web 静态资源
 const index = await fetch(`${base}/`);
@@ -189,9 +297,1195 @@ check(
   `会话数=${listed.length}`,
 );
 
+// 4c. V2：三层长期记忆 / 草稿闭环 / 跨会话检索 端到端实测
+const verifyWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-verify-ws-'));
+const memoryFile = path.join(stateRoot, 'memory', 'MEMORY.local.md');
+const skillFile = path.join(stateRoot, 'skills', 'verify-skill', 'SKILL.md');
+
+async function jsonFetch(pathname, init) {
+  const res = await fetch(`${base}${pathname}`, {
+    ...init,
+    headers: { ...auth, ...(init?.headers ?? {}) },
+  });
+  const text = await res.text();
+  let body = null;
+  try {
+    body = text ? JSON.parse(text) : null;
+  } catch {
+    body = text;
+  }
+  return { status: res.status, body };
+}
+
+async function waitForDraft(predicate, timeoutMs = 20_000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const res = await jsonFetch('/api/drafts?status=pending');
+    const found = (res.body?.drafts ?? []).find(predicate);
+    if (found) return found;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  return null;
+}
+
+// 配置指向 mock 模型的提供商
+await jsonFetch('/api/models', {
+  method: 'PUT',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    id: 'verify',
+    name: 'Verify Mock',
+    protocol: 'openai',
+    baseUrl: `http://127.0.0.1:${mockPort}/v1`,
+    apiKey: 'sk-verify',
+    models: [{ id: 'verify-model' }],
+  }),
+});
+await jsonFetch('/api/settings', {
+  method: 'PUT',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ defaultProviderId: 'verify', defaultModelId: 'verify-model' }),
+});
+
+async function createSession(title) {
+  const res = await jsonFetch('/api/sessions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode: 'build', workspacePath: verifyWorkspace, title }),
+  });
+  return res.body.sessionId;
+}
+
+async function submit(sessionId, content) {
+  await jsonFetch(`/api/sessions/${sessionId}/submit`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content }),
+  });
+}
+
+// 4c-1 草稿未确认前绝不落盘；丢弃后零痕迹
+const discardSession = await createSession('草稿丢弃校验');
+await submit(discardSession, '请记住这条记忆');
+const discardDraft = await waitForDraft((d) => d.kind === 'memory');
+check('模型提议的记忆进入 pending 草稿', Boolean(discardDraft), discardDraft?.title ?? '');
+check('草稿未确认前记忆文件不存在（未经确认绝不落盘）', !fs.existsSync(memoryFile));
+
+if (discardDraft) {
+  const discarded = await jsonFetch(`/api/drafts/${discardDraft.id}/discard`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  check('草稿丢弃接口返回成功', discarded.status === 200);
+  check('丢弃后记忆文件仍不存在（零痕迹）', !fs.existsSync(memoryFile));
+  const after = await jsonFetch('/api/drafts?status=all');
+  const status = (after.body?.drafts ?? []).find((d) => d.id === discardDraft.id)?.status;
+  check('丢弃后的草稿状态为 discarded', status === 'discarded', String(status));
+}
+
+// 4c-2 采纳记忆草稿 → 真正落盘
+const acceptSession = await createSession('草稿采纳校验');
+await submit(acceptSession, '请记住这条记忆');
+const memoryDraft = await waitForDraft((d) => d.kind === 'memory');
+check('记忆草稿待审阅队列可用', Boolean(memoryDraft));
+if (memoryDraft) {
+  const accepted = await jsonFetch(`/api/drafts/${memoryDraft.id}/accept`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  check('采纳草稿返回 200', accepted.status === 200, accepted.body?.path ?? '');
+  check('采纳后记忆文件已落盘', fs.existsSync(memoryFile));
+  check(
+    '记忆文件内容与草稿一致',
+    fs.existsSync(memoryFile) && fs.readFileSync(memoryFile, 'utf8').includes('交付自检写入的记忆'),
+  );
+}
+
+// 4c-3 记忆注入：下一轮请求的 system 消息里带 <nexus_memory>
+const injectSession = await createSession('记忆注入校验');
+await submit(injectSession, '你好');
+await new Promise((r) => setTimeout(r, 1500));
+const systemText = (mockState.lastRequest ?? [])
+  .filter((m) => m.role === 'system')
+  .map((m) => m.content)
+  .join('\n');
+check('记忆已注入模型上下文（<nexus_memory>）', systemText.includes('<nexus_memory>'));
+check(
+  '注入内容包含已确认的记忆',
+  systemText.includes('交付自检写入的记忆'),
+);
+
+// 4c-4 Skill 草稿采纳后立即热生效
+const skillSession = await createSession('技能草稿校验');
+await submit(skillSession, '把这套流程存成技能');
+const skillDraft = await waitForDraft((d) => d.kind === 'skill');
+check('技能草稿进入待审阅队列', Boolean(skillDraft));
+if (skillDraft) {
+  const accepted = await jsonFetch(`/api/drafts/${skillDraft.id}/accept`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  check('技能草稿采纳返回 200', accepted.status === 200);
+  check('SKILL.md 已落盘', fs.existsSync(skillFile));
+  const skills = await jsonFetch('/api/skills');
+  check(
+    '采纳后技能立即可被 /api/skills 列出（热生效）',
+    (skills.body ?? []).some((s) => s.name === 'verify-skill'),
+  );
+}
+
+// 4c-5 MemoryGuard：含密钥的记忆内容被确定性拦截
+const guarded = await jsonFetch('/api/memory', {
+  method: 'PUT',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ scope: 'user', content: 'sk-abcdefghijklmnopqrstuvwxyz012345' }),
+});
+check('含密钥的记忆内容被 MemoryGuard 拦截（HTTP 400）', guarded.status === 400, `status=${guarded.status}`);
+check(
+  '被拦截的密钥内容没有写入磁盘',
+  !fs.existsSync(path.join(stateRoot, 'memory', 'USER.local.md')) ||
+    !fs.readFileSync(path.join(stateRoot, 'memory', 'USER.local.md'), 'utf8').includes('sk-'),
+);
+
+// 4c-5b 状态码语义：不存在的草稿 -> 404，不存在的记忆快照 -> 404
+const missingDraft = await jsonFetch('/api/drafts/does-not-exist/accept', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({}),
+});
+check('采纳不存在的草稿返回 HTTP 404', missingDraft.status === 404, `status=${missingDraft.status}`);
+
+const missingRollback = await jsonFetch('/api/memory/rollback', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ scope: 'global', versionId: 'no-such-version' }),
+});
+check('回滚不存在的记忆快照返回 HTTP 404', missingRollback.status === 404, `status=${missingRollback.status}`);
+
+// 4c-6 版本快照与一键回滚
+await jsonFetch('/api/memory', {
+  method: 'PUT',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ scope: 'global', content: '第一版内容' }),
+});
+await jsonFetch('/api/memory', {
+  method: 'PUT',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ scope: 'global', content: '第二版内容' }),
+});
+const versions = await jsonFetch('/api/memory/versions?scope=global');
+const firstVersion = (versions.body?.versions ?? [])[0];
+check('每次写入前自动生成版本快照', Boolean(firstVersion), firstVersion?.versionId ?? '');
+if (firstVersion) {
+  const rollback = await jsonFetch('/api/memory/rollback', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ scope: 'global', versionId: firstVersion.versionId }),
+  });
+  check('回滚接口返回 200', rollback.status === 200);
+  check(
+    '回滚后内容恢复到历史版本',
+    fs.readFileSync(memoryFile, 'utf8').includes('第一版内容'),
+    fs.readFileSync(memoryFile, 'utf8').slice(0, 40),
+  );
+}
+
+// 4c-7 跨会话检索
+const search = await jsonFetch('/api/sessions/search?q=' + encodeURIComponent('记忆'));
+check('跨会话检索接口返回命中', (search.body?.hits ?? []).length > 0, `命中=${(search.body?.hits ?? []).length}`);
+
+// 4d. 记忆目录是模型写禁区：模型无法直接篡改记忆文件
+const memoryDirEntry = path.join(stateRoot, 'memory');
+check(
+  '记忆目录存在于受保护路径之下（模型写禁区）',
+  fs.existsSync(memoryDirEntry) &&
+    fs.readFileSync(path.join(root, 'packages', 'core', 'src', 'sandbox', 'PathFence.ts'), 'utf8').includes(
+      "path.join(this.stateRoot, 'memory')",
+    ),
+);
+
+// 4e. V3：多模态图片 / 内置安全联网 / 飞书远程通道 端到端实测
+//     —— 全部使用临时 stateRoot + 注入式 Mock，100% 离线确定性通过。
+
+/** 构造一个 24 字节的合法 PNG（IHDR 宽高可读）。 */
+function makePng(width, height) {
+  const buf = Buffer.alloc(24);
+  buf.writeUInt8(0x89, 0);
+  buf.writeUInt8(0x50, 1);
+  buf.writeUInt8(0x4e, 2);
+  buf.writeUInt8(0x47, 3);
+  buf.writeUInt8(0x0d, 4);
+  buf.writeUInt8(0x0a, 5);
+  buf.writeUInt8(0x1a, 6);
+  buf.writeUInt8(0x0a, 7);
+  buf.write('IHDR', 12, 'latin1');
+  buf.writeUInt32BE(width, 16);
+  buf.writeUInt32BE(height, 20);
+  return buf;
+}
+
+// 4e-1 附件上传：魔数校验 + 未授权 401
+const pngUpload = await jsonFetch('/api/attachments', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    name: 'verify.png',
+    mime: 'image/png',
+    base64: makePng(16, 9).toString('base64'),
+  }),
+});
+check(
+  '合法 PNG 上传返回 201 且附件 ID 符合 att_<YYYYMM>_<sha12>',
+  pngUpload.status === 201 && /^att_\d{6}_[a-f0-9]{12}$/.test(pngUpload.body?.id ?? ''),
+  pngUpload.body?.id ?? '',
+);
+check(
+  '附件宽度由魔数解析得到',
+  pngUpload.body?.width === 16 && pngUpload.body?.height === 9,
+  `width=${pngUpload.body?.width}`,
+);
+const fakeUpload = await jsonFetch('/api/attachments', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    name: 'fake.png',
+    mime: 'image/png',
+    base64: Buffer.from('this is not an image at all').toString('base64'),
+  }),
+});
+check('伪装成 .png 的非图片被魔数校验拦截（HTTP 400）', fakeUpload.status === 400, `status=${fakeUpload.status}`);
+
+if (pngUpload.body?.id) {
+  const attachmentId = pngUpload.body.id;
+  const unauthorizedAttachment = await fetch(`${base}/api/attachments/${attachmentId}`);
+  check('未授权读取图片附件返回 401', unauthorizedAttachment.status === 401, `status=${unauthorizedAttachment.status}`);
+  const authorizedAttachment = await fetch(`${base}/api/attachments/${attachmentId}`, { headers: auth });
+  const attachmentType = authorizedAttachment.headers.get('content-type');
+  check(
+    '授权读取图片附件返回原始二进制且带 nosniff',
+    authorizedAttachment.status === 200 &&
+      attachmentType === 'image/png' &&
+      authorizedAttachment.headers.get('x-content-type-options') === 'nosniff',
+    `content-type=${attachmentType}`,
+  );
+}
+
+// 4e-2 视觉请求：多模态载荷送达 Mock 模型
+await jsonFetch('/api/models', {
+  method: 'PUT',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    id: 'verify',
+    name: 'Verify Mock',
+    protocol: 'openai',
+    baseUrl: `http://127.0.0.1:${mockPort}/v1`,
+    apiKey: 'sk-verify',
+    models: [{ id: 'verify-model', supportsVision: true }],
+  }),
+});
+const visionSession = await createSession('视觉模型校验');
+const visionUpload = await jsonFetch('/api/attachments', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    name: 'vision.png',
+    base64: makePng(4, 4).toString('base64'),
+  }),
+});
+await jsonFetch(`/api/sessions/${visionSession}/submit`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ content: '看看这张图', attachmentIds: [visionUpload.body.id] }),
+});
+await new Promise((r) => setTimeout(r, 2500));
+const visionRequest = mockState.requests.find((messages) =>
+  messages.some((m) =>
+    Array.isArray(m.content) && m.content.some((part) => part?.type === 'image_url'),
+  ),
+);
+check(
+  '视觉模型的请求载荷含 image_url 多模态内容块',
+  Boolean(visionRequest),
+  visionRequest ? 'image_url 已送达' : '未观察到 image_url',
+);
+check(
+  '多模态内容块使用 data:image/png;base64 内联载荷',
+  Boolean(
+    visionRequest &&
+      visionRequest.some((m) =>
+        Array.isArray(m.content) &&
+        m.content.some(
+          (part) =>
+            part?.type === 'image_url' &&
+            String(part?.image_url?.url ?? '').startsWith('data:image/png;base64,'),
+        ),
+      ),
+  ),
+);
+
+// 4e-3 非视觉模型：友好拦截且不发无效请求
+await jsonFetch('/api/models', {
+  method: 'PUT',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    id: 'verify',
+    name: 'Verify Mock',
+    protocol: 'openai',
+    baseUrl: `http://127.0.0.1:${mockPort}/v1`,
+    apiKey: 'sk-verify',
+    models: [{ id: 'verify-model', supportsVision: false }],
+  }),
+});
+const requestCountBefore = mockState.requests.length;
+const plainSession = await createSession('非视觉模型校验');
+await jsonFetch(`/api/sessions/${plainSession}/submit`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ content: '再看看这张图', attachmentIds: [visionUpload.body.id] }),
+});
+await new Promise((r) => setTimeout(r, 1500));
+const plainView = await jsonFetch(`/api/sessions/${plainSession}`);
+const plainAssistant = (plainView.body?.messages ?? []).find((m) => m.role === 'assistant');
+check(
+  '非视觉模型收到图片时给出友好引导回复',
+  String(plainAssistant?.content ?? '').includes('未开启或不支持视觉识图'),
+  String(plainAssistant?.content ?? '').slice(0, 40),
+);
+check(
+  '非视觉模型场景绝不向模型发出无效请求',
+  mockState.requests.length === requestCountBefore,
+  `请求数增量=${mockState.requests.length - requestCountBefore}`,
+);
+
+// 4e-4 web_fetch：拦截指向本机守护进程的地址
+const fetchSession = await createSession('联网拦截校验');
+await submit(fetchSession, '联网看看本机');
+await new Promise((r) => setTimeout(r, 2500));
+const fetchView = await jsonFetch(`/api/sessions/${fetchSession}`);
+const fetchToolResult = (fetchView.body?.messages ?? [])
+  .flatMap((m) => m.toolSteps ?? [])
+  .find((step) => step.name === 'web_fetch');
+check(
+  'web_fetch 调用本机守护进程地址被 SSRF 策略拦截',
+  Boolean(fetchToolResult) && fetchToolResult.isError === true,
+  String(fetchToolResult?.content ?? '').slice(0, 80),
+);
+check(
+  'SSRF 拦截提示中明确指出本地/内网地址被拦截',
+  String(fetchToolResult?.content ?? '').includes('拦截'),
+  String(fetchToolResult?.content ?? '').slice(0, 80),
+);
+
+// 4e-3b P1-1：搜索源 HTTP 错误状态码必须被识别为失败，绝不误报 ok:true
+{
+  const { WebSearchService, PublicHttpClient } = await import('../packages/core/dist/index.js');
+  const mockRoutes = {
+    'https://api.tavily.com/search': { statusCode: 401, headers: {}, body: 'unauthorized' },
+    'https://api.search.brave.com/res/v1/web/search?q=x&count=5': {
+      statusCode: 500,
+      headers: {},
+      body: 'internal error',
+    },
+  };
+  const mockHttp = new PublicHttpClient({
+    resolve: async () => [{ address: '93.184.216.34', family: 4 }],
+    transport: {
+      async request(input) {
+        const spec = mockRoutes[input.url.toString()];
+        const body = Buffer.from(spec?.body ?? '', 'utf8');
+        return {
+          statusCode: spec?.statusCode ?? 404,
+          headers: {},
+          body: (async function* () {
+            yield new Uint8Array(body);
+          })(),
+          close: () => undefined,
+        };
+      },
+    },
+  });
+  const webConfig = {
+    fetchEnabled: true,
+    searchEnabled: true,
+    activeProvider: 'tavily',
+    providers: {
+      tavily: { apiKey: 'verify-key' },
+      brave: { apiKey: 'verify-key' },
+      bocha: {},
+      duckduckgo: { endpoint: 'https://html.duckduckgo.com/html/' },
+    },
+  };
+  const service = new WebSearchService({ config: webConfig, http: mockHttp });
+  let tavilyError = '';
+  try {
+    await service.search('x', { provider: 'tavily' });
+  } catch (err) {
+    tavilyError = err?.message ?? String(err);
+  }
+  check(
+    '搜索源返回 HTTP 401 时抛错而非返回空结果（P1-1）',
+    tavilyError.includes('401') && tavilyError.includes('Tavily'),
+    tavilyError.slice(0, 100),
+  );
+  let braveError = '';
+  try {
+    await service.search('x', { provider: 'brave' });
+  } catch (err) {
+    braveError = err?.message ?? String(err);
+  }
+  check(
+    '搜索源返回 HTTP 500 时抛错而非返回空结果（P1-1）',
+    braveError.includes('500') && braveError.includes('Brave'),
+    braveError.slice(0, 100),
+  );
+  check(
+    '搜索错误信息绝不回显本地 API Key（P1-1）',
+    !tavilyError.includes('verify-key') && !braveError.includes('verify-key'),
+    tavilyError.slice(0, 100),
+  );
+  // web_fetch / web_search 必须把 ctx.signal 透传给 HTTP 层
+  const webToolsSource = fs.readFileSync(
+    path.join(root, 'packages', 'core', 'src', 'tools', 'builtin', 'webTools.ts'),
+    'utf8',
+  );
+  check(
+    'web_fetch / web_search 工具把 ctx.signal 透传给 HTTP 层（P1-1）',
+    (webToolsSource.match(/signal: ctx\.signal/g) ?? []).length >= 2,
+    `透传次数=${(webToolsSource.match(/signal: ctx\.signal/g) ?? []).length}`,
+  );
+}
+
+// 4e-3c P0-3：CLI run --image 必须支持重复指定（可重复参数收集）
+{
+  const cliSource = fs.readFileSync(path.join(root, 'apps', 'cli', 'src', 'index.ts'), 'utf8');
+  check(
+    'CLI --image 选项带累加器与空数组默认值（P0-3）',
+    cliSource.includes('(value: string, previous: string[]) => [...previous, value]') &&
+      cliSource.includes('[] as string[]'),
+    `累加器=${cliSource.includes('(value: string, previous: string[]) => [...previous, value]')}`,
+  );
+  const imagesSource = fs.readFileSync(path.join(root, 'apps', 'cli', 'src', 'images.ts'), 'utf8');
+  check(
+    'uploadLocalImages 对单个字符串入参做归一防御（P0-3）',
+    imagesSource.includes('Array.isArray(filePaths) ? filePaths : [filePaths]'),
+    `归一逻辑=${imagesSource.includes('Array.isArray(filePaths) ? filePaths : [filePaths]')}`,
+  );
+
+  // 真实端到端：CLI run -i png1 -i png2 → 模型收到 2 个 image_url 块
+  const cliEntry = path.join(root, 'apps', 'cli', 'dist', 'index.js');
+  const cliStateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-verify-cli-img-'));
+  const cliWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-verify-cli-img-ws-'));
+  const cliRecord = path.join(cliWorkspace, 'requests.jsonl');
+  const cliMock = http.createServer((req, res) => {
+    if (!req.url?.includes('/chat/completions')) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end('{}');
+      return;
+    }
+    let body = '';
+    req.on('data', (c) => {
+      body += c;
+    });
+    req.on('end', () => {
+      fs.appendFileSync(cliRecord, `${body}\n`);
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '两张图片。' } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      res.end('data: [DONE]\n\n');
+    });
+  });
+  await new Promise((resolve) => cliMock.listen(0, '127.0.0.1', resolve));
+  const cliMockPort = cliMock.address().port;
+
+  fs.mkdirSync(path.join(cliStateRoot, 'config'), { recursive: true });
+  fs.writeFileSync(
+    path.join(cliStateRoot, 'config', 'models.json'),
+    JSON.stringify({
+      providers: {
+        mock: {
+          id: 'mock',
+          name: 'Mock',
+          protocol: 'openai',
+          baseUrl: `http://127.0.0.1:${cliMockPort}/v1`,
+          apiKey: 'sk-mock',
+          models: [{ id: 'mock-model', supportsVision: true }],
+          enabled: true,
+          headers: {},
+        },
+      },
+    }),
+  );
+  fs.writeFileSync(
+    path.join(cliStateRoot, 'config', 'settings.json'),
+    JSON.stringify({
+      defaultProviderId: 'mock',
+      defaultModelId: 'mock-model',
+      defaultPermissionPreset: 'workspace-write',
+      stepBudget: 8,
+      seatbeltEnabled: false,
+      defaultMaxRounds: 50,
+    }),
+  );
+  const png1 = path.join(cliWorkspace, 'one.png');
+  const png2 = path.join(cliWorkspace, 'two.png');
+  fs.writeFileSync(png1, makePng(12, 6));
+  fs.writeFileSync(png2, makePng(20, 10));
+
+  const cliResult = await new Promise((resolve) => {
+    execFile(
+      process.execPath,
+      [cliEntry, '--state-root', cliStateRoot, 'run', '-i', png1, '-i', png2, '请描述这两张图'],
+      { env: { ...process.env, NEXUS_HOME: cliStateRoot }, timeout: 60_000 },
+      (err, stdout, stderr) => {
+        resolve({
+          code: err && typeof err.code === 'number' ? err.code : 0,
+          stdout: String(stdout),
+          stderr: String(stderr),
+        });
+      },
+    );
+  });
+  check(
+    'CLI run -i png1 -i png2 退出码为 0（P0-3）',
+    cliResult.code === 0,
+    `code=${cliResult.code} stderr=${cliResult.stderr.slice(0, 120)}`,
+  );
+  check(
+    'CLI run --image 未触发「最多携带 4 张图片」误报（P0-3）',
+    !cliResult.stderr.includes('最多携带'),
+    cliResult.stderr.slice(0, 120),
+  );
+  const cliRecordRaw = fs.existsSync(cliRecord) ? fs.readFileSync(cliRecord, 'utf8') : '';
+  const cliUserImageParts = cliRecordRaw
+    .split('\n')
+    .filter(Boolean)
+    .flatMap((line) => {
+      try {
+        const parsed = JSON.parse(line);
+        return (parsed.messages ?? []).filter((m) => m.role === 'user' && Array.isArray(m.content));
+      } catch {
+        return [];
+      }
+    })
+    .flatMap((m) =>
+      (Array.isArray(m.content) ? m.content : []).filter(
+        (p) => p?.type === 'image_url',
+      ),
+    );
+  check(
+    'CLI run -i 两张图片后模型收到 2 个 image_url 多模态块（P0-3）',
+    cliUserImageParts.length === 2,
+    `image_url 块数=${cliUserImageParts.length}`,
+  );
+  check(
+    '多模态块使用 data:image/png;base64 内联载荷（P0-3）',
+    cliUserImageParts.every((p) => String(p.image_url?.url ?? '').startsWith('data:image/png;base64,')),
+    `首块前缀=${String(cliUserImageParts[0]?.image_url?.url ?? '').slice(0, 30)}`,
+  );
+
+  // 收尾：停掉 CLI 拉起的守护进程，关闭 mock
+  // 先记下守护进程端口（daemon.json 会在停止时被删除）
+  let cliPort = 0;
+  try {
+    const info = JSON.parse(
+      fs.readFileSync(path.join(cliStateRoot, 'daemon.json'), 'utf8'),
+    );
+    cliPort = Number(info.port) || 0;
+  } catch {
+    cliPort = 0;
+  }
+  await new Promise((resolve) => {
+    execFile(
+      process.execPath,
+      [cliEntry, '--state-root', cliStateRoot, 'daemon', 'stop'],
+      { env: { ...process.env, NEXUS_HOME: cliStateRoot }, timeout: 20_000 },
+      () => resolve(undefined),
+    );
+  });
+  // 确认 CLI 拉起的守护进程确实退出了（不得残留守护进程占用端口）
+  {
+    let cliDaemonAlive = false;
+    if (cliPort > 0) {
+      try {
+        await fetch(`http://127.0.0.1:${cliPort}/api/health`, {
+          signal: AbortSignal.timeout(1500),
+        });
+        cliDaemonAlive = true;
+      } catch {
+        cliDaemonAlive = false;
+      }
+    }
+    check(
+      'CLI run 拉起的守护进程在自检结束前已退出（无残留守护进程）',
+      cliPort > 0 && cliDaemonAlive === false,
+      cliDaemonAlive ? `端口 ${cliPort} 仍在监听` : `端口 ${cliPort} 已释放`,
+    );
+  }
+  cliMock.close();
+  fs.rmSync(cliStateRoot, { recursive: true, force: true });
+  fs.rmSync(cliWorkspace, { recursive: true, force: true });
+}
+
+// 4e-5 联网与飞书密钥：nx1: 密文落盘 + 掩码回传不覆盖真实密钥
+const webPutRes = await fetch(`${base}/api/web-tools`, {
+  method: 'PUT',
+  headers: { ...auth, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ providers: { tavily: { apiKey: 'tvly-secret-1234' } } }),
+});
+const webPutRaw = await webPutRes.text();
+check(
+  'PUT /api/web-tools 响应体绝不回显明文 apiKey（P0-1）',
+  !webPutRaw.includes('tvly-secret-1234') && !webPutRaw.includes('"apiKey"'),
+  webPutRaw.slice(0, 120),
+);
+let webPutBody = null;
+try {
+  webPutBody = JSON.parse(webPutRaw);
+} catch {
+  webPutBody = null;
+}
+check(
+  'PUT /api/web-tools 返回掩码视图 maskedApiKey',
+  Boolean(webPutBody?.config?.providers?.tavily?.maskedApiKey) &&
+    !String(webPutBody?.config?.providers?.tavily?.maskedApiKey ?? '').includes('tvly-secret-1234'),
+  String(webPutBody?.config?.providers?.tavily?.maskedApiKey ?? ''),
+);
+const webToggleRes = await fetch(`${base}/api/web-tools`, {
+  method: 'PUT',
+  headers: { ...auth, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ fetchEnabled: false }),
+});
+const webToggleRaw = await webToggleRes.text();
+check(
+  '仅修改 fetchEnabled 的 PUT 同样不回显明文密钥（P0-1）',
+  !webToggleRaw.includes('tvly-secret-1234') && !webToggleRaw.includes('"apiKey"'),
+  webToggleRaw.slice(0, 120),
+);
+const webOnDiskAfterToggle = JSON.parse(
+  fs.readFileSync(path.join(stateRoot, 'config', 'web.json'), 'utf8'),
+);
+check(
+  '只改布尔开关后磁盘上的真实密钥未丢失（P0-1）',
+  decryptSecret(stateRoot, webOnDiskAfterToggle?.providers?.tavily?.apiKey) === 'tvly-secret-1234',
+);
+// 恢复开关，避免影响后续自检项
+await jsonFetch('/api/web-tools', {
+  method: 'PUT',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ fetchEnabled: true }),
+});
+
+await jsonFetch('/api/web-tools', {
+  method: 'PUT',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ providers: { tavily: { apiKey: 'tvly-secret-1234' } } }),
+});
+const webFile = fs.readFileSync(path.join(stateRoot, 'config', 'web.json'), 'utf8');
+check(
+  'web.json 中的搜索源密钥为 nx1: 密文',
+  !webFile.includes('tvly-secret-1234') && webFile.includes('nx1:'),
+);
+const webView = await jsonFetch('/api/web-tools');
+const maskedTavily = webView.body?.providers?.tavily?.maskedApiKey ?? '';
+check('GET /api/web-tools 返回掩码而非明文密钥', Boolean(maskedTavily) && !maskedTavily.includes('tvly-secret-1234'), maskedTavily);
+await jsonFetch('/api/web-tools', {
+  method: 'PUT',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ providers: { tavily: { apiKey: maskedTavily } } }),
+});
+const webOnDisk = JSON.parse(fs.readFileSync(path.join(stateRoot, 'config', 'web.json'), 'utf8'));
+check(
+  '掩码回传后联网密钥未被覆盖（解密后仍等于原值）',
+  decryptSecret(stateRoot, webOnDisk?.providers?.tavily?.apiKey) === 'tvly-secret-1234',
+);
+
+await jsonFetch('/api/channels/feishu', {
+  method: 'PUT',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    enabled: false,
+    appId: 'cli_verify',
+    appSecret: 'feishu-secret-5678',
+    allowedOpenIds: ['ou_verify_1'],
+  }),
+});
+const channelsFile = fs.readFileSync(path.join(stateRoot, 'config', 'channels.json'), 'utf8');
+check(
+  'channels.json 中的飞书密钥为 nx1: 密文',
+  !channelsFile.includes('feishu-secret-5678') && channelsFile.includes('nx1:'),
+);
+const channelsView = await jsonFetch('/api/channels');
+const maskedSecret = channelsView.body?.feishu?.maskedAppSecret ?? '';
+check('GET /api/channels 返回掩码而非明文 appSecret', Boolean(maskedSecret) && !maskedSecret.includes('feishu-secret-5678'), maskedSecret);
+await jsonFetch('/api/channels/feishu', {
+  method: 'PUT',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ appSecret: maskedSecret }),
+});
+const channelsOnDisk = JSON.parse(fs.readFileSync(path.join(stateRoot, 'config', 'channels.json'), 'utf8'));
+check(
+  '掩码回传后飞书密钥未被覆盖（解密后仍等于原值）',
+  decryptSecret(stateRoot, channelsOnDisk?.appSecret) === 'feishu-secret-5678',
+);
+
+// 4e-6 attachments / channels 目录是模型写禁区
+const pathFenceSource = fs.readFileSync(path.join(root, 'packages', 'core', 'src', 'sandbox', 'PathFence.ts'), 'utf8');
+check(
+  'attachments 与 channels 目录已纳入 PathFence 受保护路径',
+  pathFenceSource.includes("path.join(this.stateRoot, 'attachments')") &&
+    pathFenceSource.includes("path.join(this.stateRoot, 'channels')"),
+);
+
+// 4e-7 Mock 飞书：白名单对话 + 双端审批闭合（进程内注入 Mock 传输层）
+{
+  const { HarnessHost, MockFeishuTransport } = await import('../packages/core/dist/index.js');
+  const feishuStateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-verify-feishu-'));
+  const feishuWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-verify-feishu-ws-'));
+  const transport = new MockFeishuTransport();
+
+  const feishuProvider = {
+    id: 'feishu-verify',
+    async *streamChat(req) {
+      const lastUser = [...req.messages].reverse().find((m) => m.role === 'user');
+      // 只在「还没有工具结果」时请求危险命令：审批放行后模型必须正常收尾，
+      // 否则会再次请求同一条命令并产生**新的**待审批，掩盖 /approve 的真实效果。
+      const hasToolResult = req.messages.some((m) => m.role === 'tool');
+      if (!hasToolResult && String(lastUser?.content ?? '').includes('危险命令')) {
+        yield { type: 'tool_call', id: 'c1', name: 'bash', args: { cmd: 'rm -rf /tmp/nexus-verify' } };
+        yield { type: 'done', stopReason: 'tool_use' };
+        return;
+      }
+      yield { type: 'text', text: '来自飞书的回复' };
+      yield { type: 'done', stopReason: 'stop' };
+    },
+  };
+
+  const feishuHost = await HarnessHost.create({
+    stateRoot: feishuStateRoot,
+    workspaceRoot: feishuWorkspace,
+    providerFactory: () => feishuProvider,
+    feishuTransportFactory: () => transport,
+  });
+  feishuHost.config.writeSettings({
+    defaultProviderId: 'feishu-verify',
+    defaultModelId: 'feishu-model',
+    defaultPermissionPreset: 'danger-full-access',
+    defaultMaxRounds: 5,
+  });
+  feishuHost.config.writeProvider({
+    id: 'feishu-verify',
+    name: 'Feishu Verify',
+    protocol: 'openai',
+    baseUrl: 'http://127.0.0.1:0/v1',
+    models: [{ id: 'feishu-model' }],
+    enabled: true,
+    headers: {},
+  });
+  feishuHost.config.writeChannelsConfig({
+    enabled: true,
+    domain: 'feishu',
+    appId: 'cli_verify',
+    appSecret: 'feishu-secret-5678',
+    allowedOpenIds: ['ou_allowed_verify'],
+    defaultWorkspacePath: null,
+    notifyChatId: null,
+    pushCronResults: true,
+    pushGoalUpdates: true,
+  });
+
+  const feishuAdapter = feishuHost.plugins.getChannels().find((c) => c.id === 'feishu');
+  await feishuAdapter?.start?.();
+
+  // 非白名单 open_id：拦截并记录
+  await transport.emitMessage({ messageId: 'om_out', openId: 'ou_outsider_verify', text: '越权指令' });
+  await new Promise((r) => setTimeout(r, 400));
+  const feishuStatus = feishuAdapter?.status?.();
+  check(
+    '非白名单 open_id 被拦截且记录进最近被拒访问者',
+    (feishuStatus?.recentRejectedSenders ?? []).some((s) => s.senderId === 'ou_outsider_verify'),
+    JSON.stringify(feishuStatus?.recentRejectedSenders ?? []),
+  );
+  check(
+    '非白名单请求绝不创建会话',
+    feishuHost.listSessions().length === 0,
+    `会话数=${feishuHost.listSessions().length}`,
+  );
+
+  // 白名单对话
+  await transport.emitMessage({ messageId: 'om_ok', openId: 'ou_allowed_verify', text: '你好飞书' });
+  await new Promise((r) => setTimeout(r, 1200));
+  check('白名单 open_id 的消息成功进入内核会话', feishuHost.listSessions().length === 1, `会话数=${feishuHost.listSessions().length}`);
+  check(
+    '飞书回复已推送到会话绑定 chat',
+    transport.sentTexts.some((t) => t.text.includes('来自飞书的回复')) ||
+      transport.sentCards.some((c) => JSON.stringify(c.card).includes('来自飞书的回复')),
+    `文本数=${transport.sentTexts.length} 卡片数=${transport.sentCards.length}`,
+  );
+
+  // 双端同步审批：飞书点卡片批准
+  await transport.emitMessage({ messageId: 'om_danger', openId: 'ou_allowed_verify', text: '跑危险命令' });
+  await new Promise((r) => setTimeout(r, 1500));
+  const feishuSessionId = feishuHost.listSessions()[0]?.sessionId;
+  const feishuSession = feishuSessionId ? feishuHost.getSession(feishuSessionId) : undefined;
+  const pendingApproval = feishuSession?.view().pendingApproval;
+  check('高危操作触发飞书审批卡片', transport.sentCards.length >= 1, `卡片数=${transport.sentCards.length}`);
+  check('审批处于挂起状态', Boolean(pendingApproval), pendingApproval?.approvalId ?? '');
+  if (pendingApproval && feishuSessionId) {
+    // P0-2：审批卡片的按钮 value 必须带 sessionId（飞书回调不会回传会话上下文）
+    const approvalCard = transport.sentCards.find((c) =>
+      JSON.stringify(c.card).includes('nexusAction'),
+    );
+    const cardElements = approvalCard?.card?.elements ?? [];
+    const actionElement = cardElements.find((e) => e?.tag === 'action');
+    const cardButtons = actionElement?.actions ?? [];
+    check(
+      '审批卡片按钮 value 携带 sessionId（P0-2）',
+      cardButtons.length >= 1 && cardButtons.every((b) => Boolean(b?.value?.sessionId)),
+      JSON.stringify(cardButtons.map((b) => b?.value?.sessionId ?? '')),
+    );
+    check(
+      '审批卡片按钮 value 携带 approvalId（P0-2）',
+      cardButtons.every((b) => Boolean(b?.value?.approvalId)),
+      JSON.stringify(cardButtons.map((b) => b?.value?.approvalId ?? '')),
+    );
+
+    // P0-2：真实飞书 Card v2 长连接事件结构 → 解析 → 驱动真实回调处理
+    const { parseFeishuCardEvent } = await import('../packages/core/dist/index.js');
+    const approveValue = cardButtons[0]?.value ?? {};
+    const parsedAction = parseFeishuCardEvent({
+      operator: { open_id: 'ou_allowed_verify' },
+      context: { open_chat_id: 'oc_chat_verify', open_message_id: 'om_card_verify' },
+      action: { value: approveValue },
+    });
+    check(
+      'card.action.trigger v2 结构解析出 operator.open_id',
+      parsedAction.openId === 'ou_allowed_verify',
+      parsedAction.openId,
+    );
+    check(
+      'card.action.trigger v2 结构解析出 context.open_chat_id / open_message_id',
+      parsedAction.chatId === 'oc_chat_verify' && parsedAction.messageId === 'om_card_verify',
+      `${parsedAction.chatId} / ${parsedAction.messageId}`,
+    );
+    check(
+      '解析出的审批动作带 sessionId / approvalId / decision',
+      parsedAction.sessionId === feishuSessionId &&
+        parsedAction.approvalId === pendingApproval.approvalId &&
+        parsedAction.decision === 'allowed-once',
+      `${parsedAction.sessionId} / ${parsedAction.decision}`,
+    );
+
+    await transport.emitCardAction(parsedAction);
+    await new Promise((r) => setTimeout(r, 800));
+    check(
+      '飞书点卡片批准后审批卡片同步闭合',
+      transport.cardUpdates.length >= 1,
+      `卡片更新数=${transport.cardUpdates.length}`,
+    );
+    check(
+      '闭合后的卡片不再包含按钮（杜绝残留过期按钮）',
+      transport.cardUpdates.every((u) => !JSON.stringify(u.card).includes('"tag":"button"')),
+    );
+    // P1-2：审批闭合卡片的来源必须是 feishu，而不是 local
+    check(
+      '审批闭合卡片的来源标记为 feishu（P1-2）',
+      transport.cardUpdates.some((u) => JSON.stringify(u.card).includes('feishu')) &&
+        transport.cardUpdates.every((u) => !JSON.stringify(u.card).includes('（来源：local）')),
+      JSON.stringify(transport.cardUpdates[0]?.card ?? {}).slice(0, 160),
+    );
+    const decided = await feishuHost.decideApproval(feishuSessionId, pendingApproval.approvalId, 'rejected');
+    check('同一审批二次裁决无效（单胜者原子生效）', decided === false);
+  }
+
+  // P1-2：未绑定飞书的纯本地会话，普通 user 对话绝不误推送给白名单成员
+  {
+    const localSession = await feishuHost.createSession({ mode: 'chat', title: '纯本地会话' });
+    await feishuHost.submit(localSession.id, '本地提问，绝不该推到飞书');
+    await new Promise((r) => setTimeout(r, 1200));
+    const pushedToWhitelist = [...transport.sentTexts, ...transport.sentCards].some(
+      (t) =>
+        t.target?.receiveIdType === 'open_id' && t.target?.receiveId === 'ou_allowed_verify',
+    );
+    check(
+      '未绑定飞书的纯本地会话不会向白名单成员误推送（P1-2）',
+      pushedToWhitelist === false,
+      `文本数=${transport.sentTexts.length} 卡片数=${transport.sentCards.length}`,
+    );
+  }
+
+  // P1-2：多会话审批路由 —— /approve 只批准当前 chat 绑定的会话
+  {
+    await transport.emitMessage({
+      messageId: 'om_r1',
+      openId: 'ou_allowed_verify',
+      chatId: 'oc_chat_a',
+      text: '第一个会话',
+    });
+    await new Promise((r) => setTimeout(r, 800));
+    await transport.emitMessage({
+      messageId: 'om_r2',
+      openId: 'ou_allowed_verify',
+      chatId: 'oc_chat_b',
+      text: '第二个会话',
+    });
+    await new Promise((r) => setTimeout(r, 800));
+    const chatBindings = feishuAdapter?.chatBindings ?? {};
+    const routedSessionId = chatBindings['oc_chat_b'];
+    const routedSession = routedSessionId
+      ? feishuHost.getSession(routedSessionId)
+      : undefined;
+    check(
+      '第二个 chat 已创建独立会话（P1-2）',
+      Boolean(routedSession) && routedSessionId !== feishuSessionId,
+      `oc_chat_b 绑定=${routedSessionId ?? '无'}`,
+    );
+    if (routedSession) {
+      await transport.emitMessage({
+        messageId: 'om_r3',
+        openId: 'ou_allowed_verify',
+        chatId: 'oc_chat_b',
+        text: '跑危险命令',
+      });
+      await new Promise((r) => setTimeout(r, 1500));
+      const routedPending = routedSession?.view().pendingApproval;
+      check(
+        '第二个 chat 的会话进入待审批（P1-2）',
+        Boolean(routedPending),
+        routedPending?.approvalId ?? '',
+      );
+      if (routedPending) {
+        const shortId = routedPending.approvalId.slice(0, 8);
+        await transport.emitMessage({
+          messageId: 'om_r4',
+          openId: 'ou_allowed_verify',
+          chatId: 'oc_chat_b',
+          text: `/approve ${shortId}`,
+        });
+        await new Promise((r) => setTimeout(r, 800));
+        check(
+          'oc_chat_b 的 /approve 正确批准了自己的审批（P1-2）',
+          feishuHost.getSession(routedSessionId)?.view().pendingApproval === null,
+          `pending=${feishuHost.getSession(routedSessionId)?.view().pendingApproval?.approvalId ?? 'null'}`,
+        );
+      }
+    }
+  }
+
+  // P1-2：用法提示不得出现双斜杠
+  {
+    await transport.emitMessage({
+      messageId: 'om_usage',
+      openId: 'ou_allowed_verify',
+      chatId: 'oc_chat_a',
+      text: '/approve',
+    });
+    await new Promise((r) => setTimeout(r, 500));
+    const usageText = transport.sentTexts.find((t) => t.text.includes('用法：'))?.text ?? '';
+    check(
+      '/approve 用法提示为「用法：/approve <approvalId 前缀>」且无双斜杠（P1-2）',
+      usageText.includes('用法：/approve') && !usageText.includes('//approve'),
+      usageText.slice(0, 80),
+    );
+  }
+
+  // P1-2：ChannelManager.reload 不得重复调用 start()
+  {
+    const channelManagerSource = fs.readFileSync(
+      path.join(root, 'packages', 'core', 'src', 'channels', 'ChannelManager.ts'),
+      'utf8',
+    );
+    const reloadBlock = channelManagerSource.slice(
+      channelManagerSource.indexOf('async reload('),
+      channelManagerSource.indexOf('async reload(') + 600,
+    );
+    check(
+      'ChannelManager.reload 走 if/else 分支，不重复调用 start()（P1-2）',
+      reloadBlock.includes('if (adapter.reload)') &&
+        reloadBlock.includes('} else {') &&
+        reloadBlock.includes('if (adapter.stop) await adapter.stop();'),
+      `if-else=${reloadBlock.includes('} else {')}`,
+    );
+  }
+
+  // P1-2：CLI channel status 输出真实绑定会话数
+  {
+    const cliStatusSource = fs.readFileSync(
+      path.join(root, 'apps', 'cli', 'src', 'index.ts'),
+      'utf8',
+    );
+    check(
+      'CLI channel status 输出「绑定会话数：${status?.boundSessions ?? 0}」（P1-2）',
+      cliStatusSource.includes('绑定会话数：${status?.boundSessions ?? 0}'),
+      `boundSessions 输出=${cliStatusSource.includes('绑定会话数：${status?.boundSessions ?? 0}')}`,
+    );
+  }
+
+  // P0-2：图片下载必须走 im.v1.messageResource.get
+  {
+    const sdkSource = fs.readFileSync(
+      path.join(root, 'packages', 'core', 'src', 'channels', 'feishu', 'SdkFeishuTransport.ts'),
+      'utf8',
+    );
+    const downloadBlock = sdkSource.slice(
+      sdkSource.indexOf('async downloadMessageImage('),
+      sdkSource.indexOf('async downloadMessageImage(') + 1200,
+    );
+    check(
+      'downloadMessageImage 调用 im.v1.messageResource.get 并传 message_id / file_key / type（P0-2）',
+      downloadBlock.includes('im.v1.messageResource.get') &&
+        downloadBlock.includes('message_id: messageId') &&
+        downloadBlock.includes('file_key: imageKey') &&
+        downloadBlock.includes("type: 'image'"),
+      `messageResource.get=${downloadBlock.includes('im.v1.messageResource.get')}`,
+    );
+    check(
+      'downloadMessageImage 不再调用仅适用于机器人自传图的 im.v1.image.get（P0-2）',
+      !downloadBlock.includes('im.v1.image.get'),
+      `残留 image.get=${downloadBlock.includes('im.v1.image.get')}`,
+    );
+    check(
+      'parseFeishuCardEvent 已导出且兼容 Card v2 的 operator / context 字段（P0-2）',
+      sdkSource.includes('export function parseFeishuCardEvent') &&
+        sdkSource.includes('data.operator?.open_id') &&
+        sdkSource.includes('data.context?.open_chat_id') &&
+        sdkSource.includes('data.context?.open_message_id'),
+      `v2 字段兼容=${sdkSource.includes('data.operator?.open_id')}`,
+    );
+  }
+
+  await feishuAdapter?.stop?.();
+  await feishuHost.channels.stop();
+  fs.rmSync(feishuStateRoot, { recursive: true, force: true });
+  fs.rmSync(feishuWorkspace, { recursive: true, force: true });
+}
+
+/* --------- 守护进程健壮性：端口隔离 + 文件级停止协议 --------- */
+{
+  const serverIndexSource = fs.readFileSync(
+    path.join(root, 'packages', 'server', 'src', 'index.ts'),
+    'utf8',
+  );
+  check(
+    'startDaemon 支持 NEXUS_DAEMON_PORT / NEXUS_DAEMON_PORT_ATTEMPTS 端口隔离',
+    serverIndexSource.includes('export function resolvePortCandidates') &&
+      serverIndexSource.includes('NEXUS_DAEMON_PORT') &&
+      serverIndexSource.includes('NEXUS_DAEMON_PORT_ATTEMPTS'),
+    `resolvePortCandidates=${serverIndexSource.includes('export function resolvePortCandidates')}`,
+  );
+  check(
+    '固定端口段耗尽时兜底为「操作系统分配端口」',
+    serverIndexSource.includes('candidates.push(0)'),
+    `兜底=${serverIndexSource.includes('candidates.push(0)')}`,
+  );
+
+  const daemonSource = fs.readFileSync(
+    path.join(root, 'packages', 'server', 'src', 'daemon.ts'),
+    'utf8',
+  );
+  check(
+    'daemon.ts 提供 requestDaemonStop / isDaemonStopRequested / clearDaemonStopRequest',
+    daemonSource.includes('export function requestDaemonStop') &&
+      daemonSource.includes('export function isDaemonStopRequested') &&
+      daemonSource.includes('export function clearDaemonStopRequest'),
+  );
+  check(
+    'runDaemonProcess 轮询停止请求并优雅退出',
+    serverIndexSource.includes('isDaemonStopRequested(options.stateRoot)') &&
+      serverIndexSource.includes('setInterval'),
+  );
+
+  const daemonClientSource = fs.readFileSync(
+    path.join(root, 'apps', 'cli', 'src', 'daemonClient.ts'),
+    'utf8',
+  );
+  check(
+    'stopDaemon 先写文件级停止请求，且不再用 isProcessAlive 判定是否要停止',
+    daemonClientSource.includes('requestDaemonStop(stateRoot)') &&
+      !daemonClientSource.includes('isProcessAlive'),
+    `requestDaemonStop=${daemonClientSource.includes('requestDaemonStop(stateRoot)')}`,
+  );
+
+  const cliVitestSource = fs.readFileSync(
+    path.join(root, 'apps', 'cli', 'vitest.config.ts'),
+    'utf8',
+  );
+  check(
+    'CLI 测试通过 setupFiles 隔离守护进程端口（并行测试不再抢固定端口段）',
+    cliVitestSource.includes('setupFiles') &&
+      cliVitestSource.includes('setup-daemon-port.ts'),
+  );
+  check(
+    'CLI 端到端 --image 回归测试文件存在',
+    fs.existsSync(path.join(root, 'apps', 'cli', 'tests', 'run-image.test.ts')),
+  );
+}
+
+// 5.1 文件级停止协议端到端验证（只写标记，不发任何信号）
+{
+  const stopStateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-verify-stop-'));
+  const stopChild = spawn(process.execPath, [entry], {
+    env: { ...process.env, NEXUS_HOME: stopStateRoot },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  stopChild.stdout.resume();
+  stopChild.stderr.resume();
+
+  let stopInfo = null;
+  for (let i = 0; i < 100; i += 1) {
+    const file = path.join(stopStateRoot, 'daemon.json');
+    if (fs.existsSync(file)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+        const res = await fetch(`http://127.0.0.1:${parsed.port}/api/health`);
+        if (res.ok) {
+          stopInfo = parsed;
+          break;
+        }
+      } catch {
+        /* 继续等待 */
+      }
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  check('独立状态目录的第二个守护进程启动成功', stopInfo !== null);
+
+  if (stopInfo) {
+    // 只写停止标记，不发任何信号
+    fs.writeFileSync(path.join(stopStateRoot, 'daemon.stop'), String(Date.now()));
+    let exited = false;
+    for (let i = 0; i < 80; i += 1) {
+      try {
+        await fetch(`http://127.0.0.1:${stopInfo.port}/api/health`, {
+          signal: AbortSignal.timeout(1000),
+        });
+      } catch {
+        exited = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    check('仅写停止标记即可让守护进程自行退出（不依赖发信号权限）', exited);
+    check(
+      '守护进程退出后锁文件与停止标记都被清理',
+      !fs.existsSync(path.join(stopStateRoot, 'daemon.json')) &&
+        !fs.existsSync(path.join(stopStateRoot, 'daemon.stop')),
+    );
+  }
+  try {
+    stopChild.kill('SIGKILL');
+  } catch {
+    /* 已退出 */
+  }
+  fs.rmSync(stopStateRoot, { recursive: true, force: true });
+}
+
 // 5. 停止守护进程
 child.kill('SIGTERM');
 await new Promise((r) => setTimeout(r, 500));
+mockServer.close();
 
 // 6. 参考目录零污染
 const refs = ['deepseek-harness', 'emperor-agent', 'hermes-agent', 'wali'];

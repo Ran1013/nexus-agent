@@ -3,12 +3,19 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { SessionEventSchema, type SessionEvent } from '@nexus/protocol';
+import type { z } from 'zod';
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 
-/** 新增事件的输入类型：自动补齐 seq / timestamp / id（按事件类型精确分发）。 */
+/**
+ * 事件的**输入**类型（Schema 的 input 侧，带 default 的字段可省略）。
+ * 自动补齐 seq / timestamp / id（按事件类型精确分发）。
+ */
 export type NewEventInput = {
-  [K in SessionEvent['type']]: Omit<Extract<SessionEvent, { type: K }>, 'seq' | 'timestamp' | 'id'>;
+  [K in SessionEvent['type']]: DistributiveOmit<
+    Extract<z.input<typeof SessionEventSchema>, { type: K }>,
+    'seq' | 'timestamp' | 'id'
+  >;
 }[SessionEvent['type']];
 
 export interface OpenLogResult {

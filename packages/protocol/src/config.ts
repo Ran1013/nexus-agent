@@ -8,8 +8,26 @@ export const ModelDescriptorSchema = z.object({
   maxOutputTokens: z.number().int().optional(),
   supportsTools: z.boolean().default(true),
   supportsReasoning: z.boolean().default(false),
+  /** 是否支持视觉识图；留空时按模型名自动推断。 */
+  supportsVision: z.boolean().optional(),
 });
 export type ModelDescriptor = z.infer<typeof ModelDescriptorSchema>;
+
+/** 常见视觉模型名特征（大小写不敏感）。 */
+const VISION_MODEL_PATTERN =
+  /(gpt-4o|gpt-4\.1|gpt-4-turbo|chatgpt-4o|\bo1\b|\bo3\b|\bo4-mini\b|claude-3|claude-sonnet-4|claude-opus-4|claude-haiku-4|gemini|qwen.*vl|qvq|pixtral|llava|glm-4v|step-1v|doubao.*vision|kimi-latest|moonshot.*vision|minimax-01)/i;
+
+/**
+ * 推断模型是否支持视觉识图。
+ *
+ * - `explicit` 显式给出时直接采用（用户在能力中心手动开关）；
+ * - 否则按模型 ID 匹配常见视觉模型特征，命中为 true，其余默认 false。
+ */
+export function inferModelVision(modelId: string, explicit?: boolean): boolean {
+  if (explicit !== undefined) return explicit;
+  if (!modelId) return false;
+  return VISION_MODEL_PATTERN.test(modelId);
+}
 
 export const LlmProtocolSchema = z.enum(['openai', 'anthropic']);
 export type LlmProtocol = z.infer<typeof LlmProtocolSchema>;
@@ -47,6 +65,13 @@ export const SettingsSchema = z.object({
   stepBudget: z.number().int().default(24),
   seatbeltEnabled: z.boolean().default(true),
   defaultMaxRounds: z.number().int().default(50),
+  /** 复杂任务自动复盘开关。 */
+  distillEnabled: z.boolean().default(true),
+  /** 自动复盘触发所需的最小工具调用次数。 */
+  distillMinToolCalls: z.number().int().default(8),
+  /** 复盘辅助模型（留空表示跟随当前会话模型）。 */
+  auxiliaryProviderId: z.string().nullable().default(null),
+  auxiliaryModelId: z.string().nullable().default(null),
 });
 export type Settings = z.infer<typeof SettingsSchema>;
 

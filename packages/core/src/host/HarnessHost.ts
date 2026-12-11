@@ -44,8 +44,28 @@ import { GoalDriver } from '../goal/GoalDriver.js';
 import { CronScheduler } from '../cron/CronScheduler.js';
 import { PluginRegistry } from '../plugins/PluginRegistry.js';
 import { createSessionStatsPlugin } from '../plugins/examples/sessionStatsPlugin.js';
+import { MemoryPlugin } from '../plugins/builtin/memoryPlugin.js';
+import { DistillPlugin } from '../plugins/builtin/distillPlugin.js';
+import { WebToolsPlugin } from '../plugins/builtin/webToolsPlugin.js';
+import { ChannelManager } from '../channels/ChannelManager.js';
+import { MemoryStore } from '../memory/MemoryStore.js';
+import { SessionSearchIndex } from '../memory/SessionSearchIndex.js';
+import { DraftStore } from '../drafts/DraftStore.js';
+import { DistillEngine } from '../distill/DistillEngine.js';
+import { AttachmentStore } from '../attachments/AttachmentStore.js';
+import {
+  inferModelVision,
+  MAX_ATTACHMENTS_PER_MESSAGE,
+  type AttachmentRef,
+  type FeishuChannelConfig,
+  type MessageOrigin,
+} from '@nexus/protocol';
+import type { FeishuTransport } from '../channels/feishu/FeishuTransport.js';
+import { FeishuChannelPlugin } from '../plugins/builtin/feishuChannelPlugin.js';
+import type { ChannelStatusSnapshot } from '../plugins/types.js';
 import type { NexusPlugin } from '../plugins/types.js';
 import { isSeatbeltAvailable } from '../sandbox/seatbelt.js';
+import { ValidationError } from '../errors.js';
 
 export interface HarnessHostOptions {
   stateRoot?: string;
@@ -56,16 +76,28 @@ export interface HarnessHostOptions {
   providerFactory?: (provider: ProviderConfig) => LlmProvider;
   /** 执行环境类型（插件可注册同名工厂覆盖默认的 LocalExecutionEnvironment）。 */
   environmentKind?: string;
+  /**
+   * V3：飞书传输层工厂（测试与交付自检注入 Mock 实现，实现完全离线的验证）。
+   * 留空时使用官方 SDK 的真实长连接。
+   */
+  feishuTransportFactory?: (config: FeishuChannelConfig) => FeishuTransport;
 }
 
 export interface SessionRuntime {
   session: Session;
   approval: ApprovalService;
   questions: QuestionService;
-  queue: string[];
+  queue: QueuedInput[];
   processing: boolean;
   currentLoop: AgentLoop | null;
   skillContext: string[];
+}
+
+/** 队列中的一次输入（文本 + 可选图片附件 + 来源通道）。 */
+export interface QueuedInput {
+  content: string;
+  attachments: AttachmentRef[];
+  origin?: MessageOrigin;
 }
 
 /**
@@ -86,6 +118,18 @@ export class HarnessHost implements HostFacade {
   readonly plugins = new PluginRegistry();
   readonly goalDriver: GoalDriver;
   readonly cron: CronScheduler;
+  /** V2：三层长期记忆仓库。 */
+  readonly memoryStore: MemoryStore;
+  /** V2：跨会话检索索引。 */
+  readonly searchIndex: SessionSearchIndex;
+  /** V2：草稿池。 */
+  readonly draftStore: DraftStore;
+  /** V2：复盘提炼引擎。 */
+  readonly distillEngine: DistillEngine;
+  /** V3：多模态图片附件仓库。 */
+  readonly attachmentStore: AttachmentStore;
+  /** V3：外部通道管理器（飞书等）。 */
+  readonly channels: ChannelManager;
 
   private readonly runtimes = new Map<string, SessionRuntime>();
   private readonly defaultWorkspaceRoot: string;
@@ -109,11 +153,15 @@ export class HarnessHost implements HostFacade {
       : (root: string) => new LocalExecutionEnvironment({ workspaceRoot: root });
 
     this.skillLoader = new SkillLoader({ stateRoot: this.stateRoot });
-    this.subagents = new SubagentManager({
+    this.channels = new ChannelManager({
+      plugins: this.plugins,
+      onStatusChange: (snapshot) => this.broadcastChannelStatus(snapshot),
+    });    this.subagents = new SubagentManager({
       stateRoot: this.stateRoot,
       tools: this.registry,
       assembler: this.assembler,
       skills: [],
+      plugins: this.plugins,
       // 必须基于父会话解析模型，否则多会话场景会错绑到第 0 个会话的模型
       resolveModel: (parent: Session) => ({
         providerId: parent.providerId,
@@ -145,6 +193,41 @@ export class HarnessHost implements HostFacade {
       config: this.config,
       trigger: (task) => this.triggerCronTask(task),
     });
+
+    /* --------------------------- V2 记忆与复盘 --------------------------- */
+
+    this.memoryStore = new MemoryStore({ stateRoot: this.stateRoot });
+    this.searchIndex = new SessionSearchIndex({ stateRoot: this.stateRoot });
+    this.draftStore = new DraftStore({
+      stateRoot: this.stateRoot,
+      memoryStore: this.memoryStore,
+      onChange: (event) => this.broadcastDraftsUpdated(event.draftId, event.pendingCount),
+      onSkillAccepted: async (_name, workspaceRoot) => {
+        await this.refreshSkills(workspaceRoot);
+      },
+    });
+
+    this.distillEngine = new DistillEngine({
+      memoryStore: this.memoryStore,
+      draftStore: this.draftStore,
+      resolveAuxiliary: () => this.resolveAuxiliaryModel(),
+      resolveSessionModel: (session) => {
+        const provider = this.createProvider(session);
+        const model = session.modelId;
+        if (!provider || !model) return null;
+        return { provider, model };
+      },
+      listSkills: () => this.skills.map((s) => ({ name: s.name, description: s.description })),
+      readSkill: async (name) => {
+        const skill = this.skillLoader.get(name);
+        if (!skill) return null;
+        return fsp.readFile(skill.path, 'utf8').catch(() => null);
+      },
+    });
+
+    /* --------------------------- V3 附件仓库 --------------------------- */
+
+    this.attachmentStore = new AttachmentStore({ rootDir: this.paths.attachmentsDir });
   }
 
   static async create(options: HarnessHostOptions = {}): Promise<HarnessHost> {
@@ -154,6 +237,48 @@ export class HarnessHost implements HostFacade {
     // 插件必须在 create() 里 await 注册：setup() 可能是异步的，
     // 只有等它完成后再同步工具与命令，扩展点才真正生效。
     await host.registerPlugin(createSessionStatsPlugin());
+
+    // V2：记忆注入 / 复盘提炼两个内置插件，严格通过插件扩展口挂载
+    await host.registerPlugin(
+      new MemoryPlugin({
+        memoryStore: host.memoryStore,
+        draftStore: host.draftStore,
+        searchIndex: host.searchIndex,
+        skillExists: (skillName) => host.skillLoader.get(skillName) !== undefined,
+        remember: async (session, args) => {
+          const created = await host.distillEngine.distillMemory(session, args || undefined);
+          if (created === 0) {
+            return '本轮没有提炼出值得长期保留的新记忆。';
+          }
+          return `已生成 ${created} 份记忆草稿，待你确认后落盘（CLI 用 /drafts 审阅，或在 Web「记忆中心 → 草稿箱」处理）。`;
+        },
+      }),
+    );
+    await host.registerPlugin(
+      new DistillPlugin({
+        engine: host.distillEngine,
+        getSettings: () => host.config.readSettings(),
+      }),
+    );
+
+    // V3：内置安全联网工具（web_fetch / web_search）
+    await host.registerPlugin(
+      new WebToolsPlugin({
+        getConfig: () => host.config.readWebConfig(),
+      }),
+    );
+
+    // V3：飞书长连接远程通道（默认不建立外网连接，由 startDaemon() 或
+    // 显式 host.channels.start() 启动）
+    await host.registerPlugin(
+      new FeishuChannelPlugin({
+        host,
+        getConfig: () => host.config.readChannelsConfig(),
+        bindingsFile: host.paths.feishuBindingsFile,
+        transportFactory: options.feishuTransportFactory,
+        onStatus: (snapshot) => host.broadcastChannelStatus(snapshot),
+      }),
+    );
 
     // 探测 Seatbelt（macOS sandbox-exec）可用性
     try {
@@ -197,6 +322,12 @@ export class HarnessHost implements HostFacade {
       this.paths.workspaceDir,
       this.paths.spillDir,
       this.paths.sessionsDir,
+      this.paths.memoryDir,
+      this.paths.memoryVersionsDir,
+      this.paths.projectsDir,
+      this.paths.draftsDir,
+      this.paths.attachmentsDir,
+      this.paths.channelsDataDir,
     ]) {
       await fsp.mkdir(dir, { recursive: true });
     }
@@ -279,6 +410,8 @@ export class HarnessHost implements HostFacade {
           target: pending.target,
           params: pending.params ?? {},
         });
+        // V3：同步通知外部通道（飞书交互式审批卡片），与 Web / CLI 同时弹出
+        void this.channels.notifyApprovalAsked('feishu', { session, pending });
       },
       onDecide: (approvalId, decision, note) => {
         void session.append({
@@ -287,6 +420,17 @@ export class HarnessHost implements HostFacade {
           decision,
           note,
         });
+        // 注：外部通道的裁决闭合事件由 decideApproval() 统一广播（单胜者语义），
+        // 超时 / 取消等非用户裁决路径则在此兜底广播。
+        if (decision === 'unavailable' || decision === 'cancelled') {
+          void this.channels.notifyApprovalDecided({
+            session,
+            approvalId,
+            decision,
+            note,
+            source: 'system',
+          });
+        }
       },
     });
 
@@ -421,7 +565,11 @@ export class HarnessHost implements HostFacade {
   /* --------------------------- 输入调度 --------------------------- */
 
   /** 提交用户输入（普通消息或斜杠命令）。 */
-  async submit(sessionId: string, content: string): Promise<void> {
+  async submit(
+    sessionId: string,
+    content: string,
+    options: { attachmentIds?: string[]; origin?: MessageOrigin } = {},
+  ): Promise<void> {
     const runtime = this.runtimes.get(sessionId);
     if (!runtime) throw new Error(`会话不存在：${sessionId}`);
 
@@ -440,8 +588,24 @@ export class HarnessHost implements HostFacade {
       }
     }
 
-    runtime.queue.push(content);
+    const attachments = await this.resolveAttachments(options.attachmentIds ?? []);
+    runtime.queue.push({ content, attachments, origin: options.origin });
     void this.drain(runtime);
+  }
+
+  /** 校验并解析附件 id 列表（不存在的附件直接报错，绝不静默吞掉）。 */
+  private async resolveAttachments(ids: string[]): Promise<AttachmentRef[]> {
+    if (ids.length === 0) return [];
+    if (ids.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+      throw new ValidationError(
+        `单条消息最多携带 ${MAX_ATTACHMENTS_PER_MESSAGE} 张图片（当前 ${ids.length} 张）`,
+      );
+    }
+    const out: AttachmentRef[] = [];
+    for (const id of ids) {
+      out.push(await this.attachmentStore.get(id));
+    }
+    return out;
   }
 
   private async drain(runtime: SessionRuntime): Promise<void> {
@@ -458,9 +622,9 @@ export class HarnessHost implements HostFacade {
     }
   }
 
-  private async handleInput(runtime: SessionRuntime, input: string): Promise<void> {
+  private async handleInput(runtime: SessionRuntime, input: QueuedInput): Promise<void> {
     const { session } = runtime;
-    const parsed = SlashCommandRegistry.parse(input);
+    const parsed = SlashCommandRegistry.parse(input.content);
     if (parsed) {
       const command = this.commands.get(parsed.name);
       if (command) {
@@ -468,22 +632,40 @@ export class HarnessHost implements HostFacade {
         const result = await command.execute(ctx);
         if (result.handled) {
           const turnId = randomUUID();
-          await session.append({ type: 'turn/start', turnId, prompt: input, source: 'user' });
-          await session.append({ type: 'user/message', content: input, source: 'user' });
+          await session.append({ type: 'turn/start', turnId, prompt: input.content, source: 'user' });
+          await session.append({
+            type: 'user/message',
+            content: input.content,
+            source: 'user',
+            attachments: input.attachments,
+            origin: input.origin,
+          });
           await session.append({
             type: 'assistant/message',
             content: result.message,
             toolCalls: [],
           });
           await session.append({ type: 'turn/end', turnId, reason: 'completed' });
-          if (!session.title || session.title === '新会话') session.title = input;
+          if (!session.title || session.title === '新会话') session.title = input.content;
           await this.goalDriver.afterTurn(session);
           return;
         }
         if (result.transformedPrompt) {
-          // 用户消息先落盘，再触发模型轮次：保证日志里「用户消息在前、模型探索在后」
-          await session.append({ type: 'user/message', content: input, source: 'user' });
-          await this.runTurn(session.id, result.transformedPrompt, 'user');
+          // 用户消息先落盘，再触发模型轮次：保证日志里「用户消息在前、模型探索在后」。
+          // recordUserMessage=false：宿主已经落盘过用户原始输入，这里不能再写第二条
+          // user/message，否则界面会出现两条连续的用户气泡（/plan 场景）。
+          await session.append({
+            type: 'user/message',
+            content: input.content,
+            source: 'user',
+            attachments: input.attachments,
+            origin: input.origin,
+          });
+          await this.runTurn(session.id, result.transformedPrompt, 'user', {
+            recordUserMessage: false,
+            attachments: input.attachments,
+            origin: input.origin,
+          });
           return;
         }
       } else {
@@ -495,7 +677,10 @@ export class HarnessHost implements HostFacade {
         }
       }
     }
-    await this.runTurn(runtime.session.id, input, 'user');
+    await this.runTurn(runtime.session.id, input.content, 'user', {
+      attachments: input.attachments,
+      origin: input.origin,
+    });
   }
 
   /** 执行一个轮次（用户 / goal / cron 共用）。 */
@@ -503,13 +688,24 @@ export class HarnessHost implements HostFacade {
     sessionId: string,
     prompt: string,
     source: 'user' | 'goal' | 'cron' | 'plugin',
+    options: {
+      recordUserMessage?: boolean;
+      attachments?: AttachmentRef[];
+      origin?: MessageOrigin;
+    } = {},
   ): Promise<void> {
     const runtime = this.runtimes.get(sessionId);
     if (!runtime) throw new Error(`会话不存在：${sessionId}`);
     const { session } = runtime;
     const provider = this.createProvider(session);
     if (!provider) {
-      await session.append({ type: 'user/message', content: prompt, source });
+      await session.append({
+        type: 'user/message',
+        content: prompt,
+        source,
+        attachments: options.attachments ?? [],
+        origin: options.origin,
+      });
       await session.append({
         type: 'assistant/message',
         content: '尚未配置可用模型。请先通过 Web「能力中心」或 `nexus model add` 配置模型提供商。',
@@ -549,13 +745,56 @@ export class HarnessHost implements HostFacade {
       plugins: this.plugins,
       stepBudget: this.config.readSettings().stepBudget,
       seatbeltAvailable: this.seatbeltAvailable,
+      attachmentStore: this.attachmentStore,
+      supportsVision: this.supportsVision(session),
+      providerId: session.providerId ?? undefined,
     });
     runtime.currentLoop = loop;
     try {
-      await loop.runTurn(prompt, source);
+      const outcome = await loop.runTurn(prompt, source, options);
+      await this.notifyTurnCompleted(session, outcome);
     } finally {
       runtime.currentLoop = null;
       await this.goalDriver.afterTurn(session);
+    }
+  }
+
+  /** 轮次完成后向外部通道推送摘要（飞书等）。 */
+  private async notifyTurnCompleted(
+    session: Session,
+    outcome: { turnId: string; reason: string; source: 'user' | 'goal' | 'cron' | 'plugin' },
+  ): Promise<void> {
+    let assistantText = '';
+    for (let i = session.events.length - 1; i >= 0; i -= 1) {
+      const event = session.events[i];
+      if (!event) continue;
+      if (event.type === 'assistant/message') {
+        assistantText = event.content;
+        break;
+      }
+      if (event.type === 'turn/start') break;
+    }
+    await this.channels.notifyTurnCompleted({
+      session,
+      turnId: outcome.turnId,
+      source: outcome.source,
+      reason: outcome.reason,
+      assistantText,
+    });
+  }
+
+  /** 向全部会话广播通道状态变化。 */
+  private broadcastChannelStatus(snapshot: ChannelStatusSnapshot): void {
+    for (const runtime of this.runtimes.values()) {
+      runtime.session.emitRuntime({
+        type: 'runtime/channel-status',
+        channelId: snapshot.id,
+        state: snapshot.state,
+        lastConnectedAt: snapshot.lastConnectedAt,
+        lastError: snapshot.lastError,
+        boundSessions: snapshot.boundSessions,
+        recentRejectedSenders: snapshot.recentRejectedSenders,
+      });
     }
   }
 
@@ -605,6 +844,22 @@ export class HarnessHost implements HostFacade {
     return buildProvider(provider);
   }
 
+  /**
+   * 当前会话模型是否支持视觉识图。
+   *
+   * 优先采用模型配置里显式声明的 `supportsVision`；
+   * 未声明时按模型 ID 自动推断（见 `inferModelVision`）。
+   */
+  supportsVision(session: Session): boolean {
+    const modelId = session.modelId ?? '';
+    if (!modelId) return false;
+    const provider = session.providerId
+      ? this.config.readProviders()[session.providerId]
+      : undefined;
+    const descriptor = provider?.models.find((m) => m.id === modelId);
+    return inferModelVision(modelId, descriptor?.supportsVision);
+  }
+
   async setPermissionPreset(session: Session, preset: PermissionPreset): Promise<void> {
     session.permissionPreset = preset;
     await session.append({ type: 'permission/change', preset });
@@ -623,10 +878,21 @@ export class HarnessHost implements HostFacade {
     approvalId: string,
     decision: 'allowed-once' | 'rejected',
     note?: string,
+    source: 'local' | 'feishu' | 'system' = 'local',
   ): Promise<boolean> {
     const runtime = this.runtimes.get(sessionId);
     if (!runtime) return false;
-    return runtime.approval.decide(approvalId, decision, note);
+    const ok = runtime.approval.decide(approvalId, decision, note);
+    if (!ok) return false;
+    // 单胜者：只有第一个到达的决策才广播闭合事件
+    await this.channels.notifyApprovalDecided({
+      session: runtime.session,
+      approvalId,
+      decision,
+      note,
+      source,
+    });
+    return true;
   }
 
   async answerQuestion(sessionId: string, questionId: string, answer: string | string[]): Promise<boolean> {
@@ -745,6 +1011,35 @@ export class HarnessHost implements HostFacade {
 
   async goalCommand(session: Session, args: string): Promise<string> {
     return this.goalDriver.handleCommand(session, args);
+  }
+
+  /* --------------------------- V2 记忆与复盘 --------------------------- */
+
+  /**
+   * 解析复盘辅助模型：仅当设置里同时填了 provider 与 model、且该 provider 已配置时生效，
+   * 否则返回 null（由 DistillEngine 回退到当前会话模型）。
+   */
+  private resolveAuxiliaryModel(): { provider: LlmProvider; model: string } | null {
+    const settings = this.config.readSettings();
+    if (!settings.auxiliaryProviderId || !settings.auxiliaryModelId) return null;
+    const providerConfig = this.config.readProviders()[settings.auxiliaryProviderId];
+    if (!providerConfig) return null;
+    const provider = this.providerFactory
+      ? this.providerFactory(providerConfig)
+      : buildProvider(providerConfig);
+    return { provider, model: settings.auxiliaryModelId };
+  }
+
+  /** 向全部会话广播草稿更新事件。 */
+  private broadcastDraftsUpdated(draftId: string | undefined, pendingCount: number): void {
+    for (const runtime of this.runtimes.values()) {
+      runtime.session.emitRuntime({
+        type: 'runtime/drafts-updated',
+        sessionId: runtime.session.id,
+        pendingCount,
+        draftId,
+      });
+    }
   }
 }
 

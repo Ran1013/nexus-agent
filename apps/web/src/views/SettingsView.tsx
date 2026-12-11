@@ -3,6 +3,8 @@ import { Save } from 'lucide-react';
 import type { PermissionPreset } from '@nexus/protocol';
 import { useAppStore } from '../store/appStore';
 import { Button, Field, Panel, Spinner, Toggle } from '../components/ui';
+import { WebToolsPanel } from './WebToolsPanel';
+import { FeishuChannelPanel } from './FeishuChannelPanel';
 
 const PRESETS: Array<{ value: PermissionPreset; label: string }> = [
   { value: 'read-only', label: '只读' },
@@ -21,6 +23,10 @@ export function SettingsView() {
   const [stepBudget, setStepBudget] = useState(24);
   const [seatbeltEnabled, setSeatbeltEnabled] = useState(true);
   const [maxRounds, setMaxRounds] = useState(50);
+  const [distillEnabled, setDistillEnabled] = useState(true);
+  const [distillMinToolCalls, setDistillMinToolCalls] = useState(8);
+  const [auxiliaryProviderId, setAuxiliaryProviderId] = useState('');
+  const [auxiliaryModelId, setAuxiliaryModelId] = useState('');
   const [saving, setSaving] = useState(false);
   const [loaded, setLoaded] = useState(false);
 
@@ -32,8 +38,16 @@ export function SettingsView() {
     setStepBudget(settings.stepBudget);
     setSeatbeltEnabled(settings.seatbeltEnabled);
     setMaxRounds(settings.defaultMaxRounds);
+    setDistillEnabled(settings.distillEnabled);
+    setDistillMinToolCalls(settings.distillMinToolCalls);
+    setAuxiliaryProviderId(settings.auxiliaryProviderId ?? '');
+    setAuxiliaryModelId(settings.auxiliaryModelId ?? '');
     setLoaded(true);
   }, [settings, loaded]);
+
+  const auxModels =
+    providers.find((provider) => provider.id === auxiliaryProviderId)?.models ??
+    (auxiliaryProviderId ? [] : providers.flatMap((provider) => provider.models));
 
   const models =
     providers.find((provider) => provider.id === providerId)?.models ??
@@ -48,6 +62,10 @@ export function SettingsView() {
       stepBudget: Math.max(1, Math.round(stepBudget)),
       seatbeltEnabled,
       defaultMaxRounds: Math.max(1, Math.round(maxRounds)),
+      distillEnabled,
+      distillMinToolCalls: Math.max(1, Math.round(distillMinToolCalls)),
+      auxiliaryProviderId: auxiliaryProviderId || null,
+      auxiliaryModelId: auxiliaryModelId || null,
     });
     setSaving(false);
   };
@@ -145,6 +163,65 @@ export function SettingsView() {
             </Field>
           </div>
         </Panel>
+
+        <Panel title="复盘与自进化">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <Field label="复杂任务自动复盘" hint="主会话工具调用达到阈值后，后台调用辅助模型提炼草稿">
+              <div className="flex h-[34px] items-center gap-2">
+                <Toggle
+                  checked={distillEnabled}
+                  label="自动复盘开关"
+                  onChange={setDistillEnabled}
+                />
+                <span className="text-xs muted">{distillEnabled ? '已开启' : '已关闭'}</span>
+              </div>
+            </Field>
+            <Field label="自动复盘最小工具调用次数" hint="默认 8 次；低于该值绝不触发复盘">
+              <input
+                className="input"
+                type="number"
+                min={1}
+                value={distillMinToolCalls}
+                onChange={(event) => setDistillMinToolCalls(Number(event.target.value))}
+              />
+            </Field>
+            <Field label="复盘辅助模型 · 提供商" hint="留空表示跟随当前会话模型">
+              <select
+                className="select"
+                value={auxiliaryProviderId}
+                onChange={(event) => {
+                  setAuxiliaryProviderId(event.target.value);
+                  setAuxiliaryModelId('');
+                }}
+              >
+                <option value="">（跟随当前会话模型）</option>
+                {providers.map((provider) => (
+                  <option key={provider.id} value={provider.id}>
+                    {provider.name}（{provider.id}）
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label="复盘辅助模型 · 模型">
+              <select
+                className="select"
+                value={auxiliaryModelId}
+                onChange={(event) => setAuxiliaryModelId(event.target.value)}
+              >
+                <option value="">（跟随当前会话模型）</option>
+                {auxModels.map((model) => (
+                  <option key={model.id} value={model.id}>
+                    {model.name ?? model.id}
+                  </option>
+                ))}
+              </select>
+            </Field>
+          </div>
+        </Panel>
+
+        <WebToolsPanel />
+
+        <FeishuChannelPanel />
 
         <div>
           <Button variant="primary" disabled={saving} onClick={() => void save()}>

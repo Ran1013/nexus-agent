@@ -89,7 +89,14 @@ describe('/plan 规划闭环', () => {
     expect(decision).toContain('已批准');
     expect(session.planMode).toBe('execute');
 
-    await waitFor(() => session.events.filter((e) => e.type === 'tool/result').length >= 2);
+    // 等待方案批准后那次写入（c3）的工具结果真正落地，
+    // 不能只看「tool/result 数量 >= 2」——c1（被拦截的写入）与 c2（方案提交）
+    // 已经凑够 2 条，会与 c3 的写入产生竞态。
+    await waitFor(() => session.events.some((e) => e.type === 'tool/result' && e.callId === 'c3'));
+    const thirdResult = session.events.find(
+      (e) => e.type === 'tool/result' && e.callId === 'c3',
+    );
+    expect(thirdResult && 'isError' in thirdResult ? thirdResult.isError : null).toBe(false);
     expect(fs.existsSync(path.join(workspace, 'plan.txt'))).toBe(true);
   });
 

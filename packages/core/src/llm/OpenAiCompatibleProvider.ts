@@ -210,6 +210,11 @@ export class OpenAiCompatibleProvider implements LlmProvider {
   }
 }
 
+/** 导出给测试使用：把一条内部消息编码为 OpenAI 请求体片段。 */
+export function toOpenAiMessageForTest(m: LlmStreamRequest['messages'][number]): Record<string, unknown> {
+  return toOpenAiMessage(m);
+}
+
 function toOpenAiMessage(m: LlmStreamRequest['messages'][number]): Record<string, unknown> {
   if (m.role === 'assistant') {
     const out: Record<string, unknown> = { role: 'assistant', content: m.content || null };
@@ -224,6 +229,19 @@ function toOpenAiMessage(m: LlmStreamRequest['messages'][number]): Record<string
   }
   if (m.role === 'tool') {
     return { role: 'tool', tool_call_id: m.toolCallId ?? '', content: m.content };
+  }
+  // 多模态：仅当 user 消息确实携带图片时才编码成内容块数组；
+  // 纯文本端点必须保持 content 为字符串，否则会被判为非法参数。
+  if (m.role === 'user' && m.images && m.images.length > 0) {
+    const parts: Record<string, unknown>[] = [];
+    if (m.content) parts.push({ type: 'text', text: m.content });
+    for (const img of m.images) {
+      parts.push({
+        type: 'image_url',
+        image_url: { url: `data:${img.mime};base64,${img.base64}` },
+      });
+    }
+    return { role: 'user', content: parts };
   }
   return { role: m.role, content: m.content };
 }

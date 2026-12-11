@@ -116,6 +116,57 @@ nexus daemon start | stop | status
 | `/stop` | 中止当前轮次 |
 | `/skills` | 列出已发现的技能 |
 | `/<skill-name>` | 直接以某个技能的方式执行 |
+| `/memory` | 查看当前生效的三层长期记忆 |
+| `/drafts` | 列出待审阅的记忆 / 技能草稿 |
+| `/remember [补充说明]` | 从当前会话提炼长期记忆**草稿**（确认后才落盘） |
+| `/distill [技能名或主题]` | 把当前会话的解决过程沉淀为 `SKILL.md` **草稿**（确认后才落盘） |
+
+## 5.1 V2：长期记忆与自进化
+
+### 三层 Markdown 长期记忆
+
+| 层级 | 磁盘位置 | 注入范围 | 单层上限 |
+| :--- | :--- | :--- | :---: |
+| 用户档案 | `<stateRoot>/memory/USER.local.md` | 所有会话 | 8 KB |
+| 全局记忆 | `<stateRoot>/memory/MEMORY.local.md` | 所有会话 | 8 KB |
+| 项目记忆 | `<stateRoot>/projects/<projectHash>/AGENTS.local.md` | 仅该项目的 Build 会话 | 8 KB |
+
+- `projectHash = sha256(realpath(workspaceRoot)).slice(0, 16)`，项目私有记忆**绝不写入业务代码仓库**。
+- 注入方式：`MemoryPlugin` 通过 `onBeforeStep` 钩子把三层记忆以 `<nexus_memory>` 块追加到本步 system 消息末尾。
+- 超过 8 KB 时按完整行边界截断，并推送 `runtime/memory-warning` 事件提示精简。
+- 每次写入前自动拍版本快照（每层最多 30 份），可随时一键回滚；回滚走同一条写路径，**回滚前的当前状态同样会被备份**。
+
+### 草稿审阅闭环（审批铁律）
+
+任何记忆或 `SKILL.md` 的变更都先生成 `pending` 草稿，**只有用户显式「采纳」才会落盘**；「丢弃」不会在记忆文件或技能目录留下任何写入痕迹。
+
+- 落盘前会经过 `MemoryGuard` 双重校验：疑似密钥（`sk-…`、`ghp_…`、`AKIA…`、PEM 私钥、Bearer 令牌等）与提示注入语句（`ignore all previous instructions`、「忽略之前的指令」等）一律拒绝。
+- `<stateRoot>/memory`、`projects`、`drafts` 是模型**写禁区**：`write_file` / `edit_file` / `bash` 在任何权限预设下都无法直接篡改。
+
+### 复盘提炼（DistillEngine）
+
+- **自动**：主会话 `user` / `goal` 来源的轮次正常结束且本轮工具调用 ≥ `distillMinToolCalls`（默认 8）时，后台异步调用辅助模型复盘。
+  子 Agent 轮次（`depth > 0`）与 Cron 无人值守轮次**绝不触发**。
+- **手动**：`/remember`（提炼记忆草稿）、`/distill`（提炼技能草稿，同名技能生成增量改进版）。
+- **对话内**：`propose_memory` / `propose_skill` 工具只写入待审草稿，绝不直接落盘。
+- 辅助模型优先使用设置里的 `auxiliaryProviderId` + `auxiliaryModelId`，留空则跟随当前会话模型。
+
+### V2 管理命令
+
+```bash
+nexus memory show [--project <dir>]        # 查看三层记忆
+nexus memory versions <user|global|project> # 历史版本快照
+nexus memory rollback <scope> <versionId>  # 一键回滚
+nexus drafts list                          # 列出草稿
+nexus drafts accept <id> [--scope user|project]
+nexus drafts discard <id>
+nexus search <关键词>                       # 跨会话对话正文检索
+```
+
+### V2 HTTP 接口
+
+`GET /api/memory`、`PUT /api/memory`、`GET /api/memory/versions`、`POST /api/memory/rollback`、
+`GET /api/drafts`、`POST /api/drafts/:id/accept`、`POST /api/drafts/:id/discard`、`GET /api/sessions/search`。
 
 ## 6. 架构
 
@@ -146,6 +197,7 @@ apps/web  ─┘                                        │
 ### 权限与审批
 
 - 受保护路径（任何模式禁止）：`<stateRoot>/secrets/`、`<stateRoot>/config/`、`<stateRoot>/daemon.json`
+- V2 追加写禁区（模型任何情况下都不得直接改写）：`<stateRoot>/memory/`、`<stateRoot>/projects/`、`<stateRoot>/drafts/`
 - 高敏凭据区（永远禁写）：`~/.ssh`、`~/.aws`、`~/.config/gcloud`、`~/.gnupg`、`~/.netrc`、`~/.docker/config.json`
 - `read-only`：写文件与非只读命令需要一次性批准
 - `workspace-write`（默认）：工作区与系统临时目录内自由写入，越界写入或高危命令需要一次性批准

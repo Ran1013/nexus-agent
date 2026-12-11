@@ -1,11 +1,23 @@
 import type {
+  AttachmentRef,
   CronTask,
+  DraftDetail,
+  MemoryDocument,
+  MemoryVersion,
   ProviderView,
+  SessionSearchHit,
   SessionSummary,
   SessionView,
   Settings,
   SkillSummary,
+  FeishuChannelView,
+  WebToolsConfigView,
 } from '@nexus/protocol';
+
+export interface MemoryOverview {
+  layers: { user: MemoryDocument; global: MemoryDocument; project: MemoryDocument };
+  knownProjects: { projectHash: string; workspaceRoot: string; updatedAt: string | null }[];
+}
 import type { DaemonConnection } from './daemonClient.js';
 
 export interface RuntimeStreamEvent {
@@ -53,11 +65,51 @@ export class NexusClient {
     return this.request(`/api/sessions/${id}`, { method: 'DELETE' });
   }
 
-  submit(id: string, content: string): Promise<{ ok: boolean }> {
+  submit(id: string, content: string, attachmentIds?: string[]): Promise<{ ok: boolean }> {
     return this.request(`/api/sessions/${id}/submit`, {
       method: 'POST',
-      body: JSON.stringify({ content }),
+      body: JSON.stringify({ content, attachmentIds: attachmentIds ?? [] }),
     });
+  }
+
+  /** 上传本地图片，返回附件元数据。 */
+  uploadAttachment(payload: {
+    name: string;
+    mime?: string;
+    base64: string;
+  }): Promise<AttachmentRef> {
+    return this.request('/api/attachments', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  /** 读取联网工具配置（脱敏视图）。 */
+  getWebTools(): Promise<WebToolsConfigView> {
+    return this.request('/api/web-tools');
+  }
+
+  /** 保存联网工具配置。 */
+  saveWebTools(payload: unknown): Promise<unknown> {
+    return this.request('/api/web-tools', { method: 'PUT', body: JSON.stringify(payload) });
+  }
+
+  /** 读取通道总览。 */
+  getChannels(): Promise<{ feishu: FeishuChannelView; statuses: unknown[] }> {
+    return this.request('/api/channels');
+  }
+
+  /** 保存飞书通道配置。 */
+  saveFeishuChannel(payload: unknown): Promise<unknown> {
+    return this.request('/api/channels/feishu', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  /** 测试飞书通道连通性。 */
+  testFeishuChannel(): Promise<{ ok: boolean; botName?: string; error?: string }> {
+    return this.request('/api/channels/feishu/test', { method: 'POST', body: '{}' });
   }
 
   stop(id: string): Promise<{ ok: boolean }> {
@@ -138,6 +190,65 @@ export class NexusClient {
 
   saveSettings(patch: Partial<Settings>): Promise<Settings> {
     return this.request('/api/settings', { method: 'PUT', body: JSON.stringify(patch) });
+  }
+
+  /* --------------------------- V2 记忆与草稿 --------------------------- */
+
+  listMemory(workspacePath?: string): Promise<MemoryOverview> {
+    const query = workspacePath ? `?workspacePath=${encodeURIComponent(workspacePath)}` : '';
+    return this.request(`/api/memory${query}`);
+  }
+
+  saveMemory(scope: 'user' | 'global' | 'project', content: string, workspacePath?: string): Promise<unknown> {
+    return this.request('/api/memory', {
+      method: 'PUT',
+      body: JSON.stringify({ scope, content, workspacePath }),
+    });
+  }
+
+  listMemoryVersions(
+    scope: 'user' | 'global' | 'project',
+    workspacePath?: string,
+  ): Promise<{ versions: MemoryVersion[] }> {
+    const params = new URLSearchParams({ scope });
+    if (workspacePath) params.set('workspacePath', workspacePath);
+    return this.request(`/api/memory/versions?${params.toString()}`);
+  }
+
+  rollbackMemory(
+    scope: 'user' | 'global' | 'project',
+    versionId: string,
+    workspacePath?: string,
+  ): Promise<unknown> {
+    return this.request('/api/memory/rollback', {
+      method: 'POST',
+      body: JSON.stringify({ scope, versionId, workspacePath }),
+    });
+  }
+
+  listDrafts(status: 'pending' | 'all' = 'all', sessionId?: string): Promise<{ drafts: DraftDetail[] }> {
+    const params = new URLSearchParams({ status });
+    if (sessionId) params.set('sessionId', sessionId);
+    return this.request(`/api/drafts?${params.toString()}`);
+  }
+
+  acceptDraft(
+    id: string,
+    payload: { content?: string; targetScope?: 'user' | 'project' } = {},
+  ): Promise<{ ok: boolean; path: string }> {
+    return this.request(`/api/drafts/${id}/accept`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  discardDraft(id: string): Promise<{ ok: boolean }> {
+    return this.request(`/api/drafts/${id}/discard`, { method: 'POST', body: JSON.stringify({}) });
+  }
+
+  searchSessions(query: string, limit = 10): Promise<{ hits: SessionSearchHit[] }> {
+    const params = new URLSearchParams({ q: query, limit: String(limit) });
+    return this.request(`/api/sessions/search?${params.toString()}`);
   }
 
   /** 订阅会话 SSE 事件流。 */

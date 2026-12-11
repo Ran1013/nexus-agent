@@ -6,6 +6,7 @@ import {
   PermissionPresetSchema,
   PlanPhaseSchema,
 } from './permissions.js';
+import { AttachmentRefSchema, MessageOriginSchema } from './attachments.js';
 
 /** 日志行的公共字段。 */
 const eventBase = {
@@ -113,6 +114,10 @@ export const UserMessageEventSchema = z.object({
   type: z.literal('user/message'),
   content: z.string(),
   source: z.enum(['user', 'goal', 'cron', 'plugin']).default('user'),
+  /** V3：随消息携带的图片附件元数据（不含二进制）。 */
+  attachments: z.array(AttachmentRefSchema).default([]),
+  /** V3：消息来源通道（如飞书）。 */
+  origin: MessageOriginSchema.optional(),
 });
 
 export const AssistantMessageEventSchema = z.object({
@@ -281,6 +286,39 @@ export const RuntimeStreamEventSchema = z.discriminatedUnion('type', [
     type: z.literal('runtime/session-state'),
     sessionId: z.string(),
     view: z.unknown(),
+  }),
+  z.object({
+    type: z.literal('runtime/drafts-updated'),
+    /** 触发更新的会话（全局事件时为空）。 */
+    sessionId: z.string().optional(),
+    pendingCount: z.number().int().default(0),
+    draftId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('runtime/channel-status'),
+    channelId: z.string(),
+    state: z.enum(['disabled', 'connecting', 'connected', 'error']),
+    lastConnectedAt: z.string().nullable().optional(),
+    lastError: z.string().nullable().optional(),
+    boundSessions: z.number().int().optional(),
+    recentRejectedSenders: z
+      .array(
+        z.object({
+          senderId: z.string(),
+          name: z.string().optional(),
+          rejectedAt: z.string(),
+        }),
+      )
+      .optional(),
+  }),
+  z.object({
+    type: z.literal('runtime/memory-warning'),
+    sessionId: z.string().optional(),
+    scope: z.enum(['user', 'global', 'project']).optional(),
+    /** 人类可读的告警说明。 */
+    message: z.string().default(''),
+    byteLength: z.number().int().optional(),
+    limitBytes: z.number().int().optional(),
   }),
 ]);
 export type RuntimeStreamEvent = z.infer<typeof RuntimeStreamEventSchema>;

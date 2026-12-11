@@ -11,6 +11,7 @@ import { SystemPromptAssembler, type SkillCatalogEntry } from '../loop/SystemPro
 import { JsonlSessionLog } from '../session/JsonlSessionLog.js';
 import { Session } from '../host/Session.js';
 import type { ToolRegistry } from '../tools/ToolRegistry.js';
+import type { PluginRegistry } from '../plugins/PluginRegistry.js';
 import type { LlmProvider } from '../llm/types.js';
 import { subagentDir } from '../paths.js';
 
@@ -47,6 +48,11 @@ export interface SubagentManagerOptions {
   ) => { providerId: string | null; modelId: string | null; provider: LlmProvider | null };
   /** 按 providerId 解析 provider（支持 `providerId/modelId` 形式的模型覆盖）。 */
   resolveProvider?: (providerId: string) => LlmProvider | null;
+  /**
+   * 插件注册表：子 Agent 也挂载插件（记忆注入等），
+   * 但轮次深度 > 0 时不会触发自动复盘（由 DistillPlugin 的 depth 闸门保证）。
+   */
+  plugins?: PluginRegistry;
   maxDepth?: number;
   maxConcurrency?: number;
 }
@@ -223,6 +229,7 @@ export class SubagentManager {
         excludeTools,
         depth: childDepth,
         subagents: this,
+        plugins: this.options.plugins,
       });
 
       const prompt = `你是主 Agent 的子 Agent，职责：${task.role}\n\n任务：\n${task.prompt}\n\n请完成该任务并给出结构化结论摘要。`;

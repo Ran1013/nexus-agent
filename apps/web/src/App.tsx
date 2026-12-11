@@ -8,6 +8,7 @@ import { TokenGate } from './components/TokenGate';
 import { TopBar } from './components/TopBar';
 import { CapabilitiesView } from './views/CapabilitiesView';
 import { ChatView } from './views/ChatView';
+import { MemoryView } from './views/MemoryView';
 import { CronView } from './views/CronView';
 import { SettingsView } from './views/SettingsView';
 
@@ -45,6 +46,7 @@ export function App() {
         <TopBar />
         <main className="flex min-h-0 flex-1 flex-col">
           {nav === 'chat' ? <ChatView /> : null}
+          {nav === 'memory' ? <MemoryView /> : null}
           {nav === 'cron' ? <CronView /> : null}
           {nav === 'capabilities' ? <CapabilitiesView /> : null}
           {nav === 'settings' ? <SettingsView /> : null}

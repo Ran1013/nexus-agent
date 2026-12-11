@@ -4,6 +4,7 @@ import chalk from 'chalk';
 import { select, text } from '@clack/prompts';
 import type { SessionView } from '@nexus/protocol';
 import type { NexusClient, RuntimeStreamEvent } from './client.js';
+import { uploadLocalImages } from './images.js';
 
 export interface TuiOptions {
   client: NexusClient;
@@ -59,8 +60,26 @@ export async function runInteractive(options: TuiOptions): Promise<void> {
     rl.prompt();
   };
 
-  const handleEvent = async (event: RuntimeStreamEvent): Promise<void> => {
-    if (event['type'] === 'runtime/text-delta') {
+  // 已打印过标记的用户消息 id（避免重复输出）
+  const markedUserMessages = new Set<string>();
+
+  /** 为来自飞书 / 带图片的用户消息打印终端标记。 */
+  const printUserMarkers = (view: SessionView): void => {
+    for (const message of view.messages) {
+      if (message.role !== 'user') continue;
+      if (markedUserMessages.has(message.id)) continue;
+      const markers: string[] = [];
+      if (message.origin?.channel === 'feishu') markers.push(chalk.blue('[飞书]'));
+      for (const attachment of message.attachments ?? []) {
+        markers.push(chalk.blue(`[图片: ${attachment.name}]`));
+      }
+      if (markers.length === 0) continue;
+      markedUserMessages.add(message.id);
+      console.log(markers.join(' '));
+    }
+  };
+
+  const handleEvent = async (event: RuntimeStreamEvent): Promise<void> => {    if (event['type'] === 'runtime/text-delta') {
       const delta = String(event['delta'] ?? '');
       currentAssistant += delta;
       process.stdout.write(delta);
@@ -82,8 +101,23 @@ export async function runInteractive(options: TuiOptions): Promise<void> {
       }
       return;
     }
+    if (event['type'] === 'runtime/drafts-updated') {
+      const count = Number(event['pendingCount'] ?? 0);
+      if (count > 0) {
+        console.log(
+          chalk.yellow(`\n💡 新增 ${count} 份待审阅的记忆/技能草稿，输入 /drafts 查看并确认`),
+        );
+      }
+      return;
+    }
+    if (event['type'] === 'runtime/memory-warning') {
+      console.log(chalk.yellow(`⚠ ${String(event['message'] ?? '')}`));
+      return;
+    }
     if (event['type'] === 'runtime/session-state') {
       const view = event['view'] as SessionView;
+      // V3：标注跨端来源与图片附件
+      printUserMarkers(view);
       // 跟从服务端状态：只有会话真的回到 idle / error 才算结束
       if (view.status === 'running' || view.status === 'waiting-approval') {
         running = true;
@@ -132,23 +166,84 @@ export async function runInteractive(options: TuiOptions): Promise<void> {
     }
   };
 
-  const stream = (async (): Promise<void> => {
-    try {
-      for await (const event of client.events(session.sessionId, controller.signal)) {
-        await handleEvent(event);
+  // SSE 订阅必须可重入：`/new` 之后要立刻切到新会话的事件流，
+  // 否则新会话的流式输出永远不会到达终端（v1 二审遗留 P2）。
+  const streamState: { abort: AbortController | null } = { abort: null };
+  let streamTask: Promise<void> = Promise.resolve();
+
+  const startStream = (targetSessionId: string): void => {
+    streamState.abort?.abort();
+    const ac = new AbortController();
+    streamState.abort = ac;
+    streamTask = (async (): Promise<void> => {
+      try {
+        for await (const event of client.events(targetSessionId, ac.signal)) {
+          await handleEvent(event);
+        }
+      } catch {
+        /* 订阅中断时静默结束 */
       }
-    } catch {
-      /* 订阅中断时静默结束 */
-    }
-  })();
+    })();
+  };
+
+  startStream(session.sessionId);
 
   printStatus(session);
   prompt();
+  /** `/drafts`：在终端逐条审阅待审草稿（彩色红绿 Diff + 采纳 / 丢弃）。 */
+  const reviewDrafts = async (): Promise<void> => {
+    try {
+      const { drafts } = await client.listDrafts('pending');
+      if (drafts.length === 0) {
+        console.log(chalk.yellow('当前没有待审阅的记忆 / 技能草稿。'));
+        prompt();
+        return;
+      }
+      for (const draft of drafts) {
+        console.log(chalk.bold(`\n[${draft.id.slice(0, 8)}] ${draft.title}`));
+        if (draft.reason) console.log(chalk.dim(`理由：${draft.reason}`));
+        console.log(chalk.dim(`目标路径：${draft.targetPath ?? '(采纳后确定)'}`));
+        for (const line of draft.diff) {
+          if (line.type === 'add') console.log(chalk.green(`+ ${line.text}`));
+          else if (line.type === 'del') console.log(chalk.red(`- ${line.text}`));
+          else console.log(chalk.dim(`  ${line.text}`));
+        }
+        const options = [
+          { value: 'accept-default', label: '采纳并写入默认位置' },
+          ...(draft.kind === 'skill'
+            ? [{ value: 'accept-project', label: '采纳并写入当前项目 .nexus/skills' }]
+            : []),
+          { value: 'discard', label: '丢弃' },
+          { value: 'later', label: '稍后处理' },
+        ];
+        const choice = await select({ message: '如何处理这份草稿？', options });
+        if (choice === 'accept-default' || choice === 'accept-project') {
+          const result = await client.acceptDraft(draft.id, {
+            targetScope: choice === 'accept-project' ? 'project' : undefined,
+          });
+          console.log(chalk.green(`已采纳，落盘路径：${result.path}`));
+        } else if (choice === 'discard') {
+          await client.discardDraft(draft.id);
+          console.log(chalk.green('草稿已丢弃。'));
+        } else {
+          console.log(chalk.dim('已跳过，稍后可用 /drafts 继续处理。'));
+        }
+      }
+    } catch (err) {
+      console.log(chalk.red(`草稿审阅失败：${(err as Error).message}`));
+    }
+    prompt();
+  };
 
   rl.on('line', (line) => {
     const content = line.trim();
     if (content.length === 0) {
       prompt();
+      return;
+    }
+    // /drafts 由 CLI 本地拦截：直接在终端完成审阅闭环
+    if (content === '/drafts') {
+      void reviewDrafts();
       return;
     }
     // /new 由 CLI 侧直接创建并切换会话，避免用户还停留在旧会话上
@@ -162,6 +257,8 @@ export async function runInteractive(options: TuiOptions): Promise<void> {
         })
         .then((next) => {
           session = next;
+          // 立刻重连到新会话的 SSE 流（否则新会话没有流式输出）
+          startStream(next.sessionId);
           console.log(chalk.green(`已切换到新会话：${next.sessionId}`));
           printStatus(next);
           prompt();
@@ -170,6 +267,31 @@ export async function runInteractive(options: TuiOptions): Promise<void> {
           console.log(chalk.red(`新建会话失败：${err.message}`));
           prompt();
         });
+      return;
+    }
+    // V3：/image <本地图片路径> [提问文本] —— 上传图片并连同提问一并提交
+    if (content.startsWith('/image ')) {
+      const rest = content.slice('/image'.length).trim();
+      const parts = rest.split(/\s+/);
+      const imagePath = parts.shift() ?? '';
+      const question = parts.join(' ');
+      if (!imagePath) {
+        console.log(chalk.yellow('用法：/image <本地图片路径> [提问文本]'));
+        prompt();
+        return;
+      }
+      running = true;
+      currentAssistant = '';
+      void (async () => {
+        try {
+          const ids = await uploadLocalImages(client, [imagePath]);
+          await client.submit(session.sessionId, question, ids);
+        } catch (err) {
+          console.log(chalk.red(`图片上传失败：${(err as Error).message}`));
+          running = false;
+          prompt();
+        }
+      })();
       return;
     }
     running = true;
@@ -195,7 +317,8 @@ export async function runInteractive(options: TuiOptions): Promise<void> {
   });
 
   await closed;
-  await stream;
+  streamState.abort?.abort();
+  await streamTask;
   if (stopped) {
     console.log(chalk.dim('再见。'));
   }

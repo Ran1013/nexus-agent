@@ -1,10 +1,15 @@
 import { create } from 'zustand';
 import type {
   CronTask,
+  DraftDetail,
   McpServerConfig,
+  MemoryDocument,
+  MemoryScope,
+  MemoryVersion,
   PermissionPreset,
   ProviderView,
   RuntimeStreamEvent,
+  SessionSearchHit,
   SessionSummary,
   SessionView,
   Settings,
@@ -20,7 +25,7 @@ import {
   writeToken,
 } from '../api';
 
-export type NavKey = 'chat' | 'cron' | 'capabilities' | 'settings';
+export type NavKey = 'chat' | 'memory' | 'cron' | 'capabilities' | 'settings';
 
 export interface Toast {
   id: number;
@@ -42,6 +47,8 @@ export interface ModelFormState {
   baseUrl: string;
   apiKey: string;
   models: string;
+  /** 模型 ID -> 视觉识图开关（undefined 表示按模型名自动推断）。 */
+  vision: Record<string, boolean>;
 }
 
 export interface McpFormState {
@@ -69,6 +76,7 @@ const emptyModelForm: ModelFormState = {
   baseUrl: '',
   apiKey: '',
   models: '',
+  vision: {},
 };
 
 const emptyMcpForm: McpFormState = {
@@ -109,6 +117,14 @@ export interface AppState {
   cronTasks: CronTask[];
   settings: Settings | null;
 
+  /* V2：三层记忆与草稿 */
+  memoryLayers: { user: MemoryDocument; global: MemoryDocument; project: MemoryDocument } | null;
+  knownProjects: { projectHash: string; workspaceRoot: string; updatedAt: string | null }[];
+  memoryVersions: MemoryVersion[];
+  memoryWorkspace: string;
+  drafts: DraftDetail[];
+  searchHits: SessionSearchHit[];
+
   toasts: Toast[];
   busy: boolean;
 
@@ -128,7 +144,7 @@ export interface AppState {
   createSession: (mode: 'chat' | 'build', workspacePath?: string) => Promise<void>;
   openSession: (sessionId: string) => Promise<void>;
   deleteSession: (sessionId: string) => Promise<void>;
-  submit: (content: string) => Promise<void>;
+  submit: (content: string, attachmentIds?: string[]) => Promise<void>;
   stop: () => Promise<void>;
   respondApproval: (decision: 'allowed-once' | 'rejected', note?: string) => Promise<void>;
   respondQuestion: (answer: string | string[]) => Promise<void>;
@@ -158,6 +174,20 @@ export interface AppState {
   runCronTask: (id: string) => Promise<void>;
 
   saveSettings: (patch: Partial<Settings>) => Promise<void>;
+
+  /* V2：记忆与草稿 */
+  loadMemory: (workspacePath?: string) => Promise<void>;
+  saveMemoryLayer: (scope: MemoryScope, content: string) => Promise<void>;
+  loadMemoryVersions: (scope: MemoryScope) => Promise<void>;
+  rollbackMemory: (scope: MemoryScope, versionId: string) => Promise<void>;
+  setMemoryWorkspace: (workspacePath: string) => void;
+  loadDrafts: (status?: 'pending' | 'all') => Promise<void>;
+  acceptDraft: (
+    id: string,
+    payload?: { content?: string; targetScope?: 'user' | 'project' },
+  ) => Promise<void>;
+  discardDraft: (id: string) => Promise<void>;
+  searchSessions: (query: string) => Promise<void>;
 }
 
 let toastSeq = 0;
@@ -234,6 +264,17 @@ export const useAppStore = create<AppState>((set, get) => {
 
   const handleEvent = (event: RuntimeStreamEvent) => {
     const state = get();
+    if (event.type === 'runtime/drafts-updated') {
+      void get().loadDrafts();
+      if (event.pendingCount > 0) {
+        get().pushToast('info', `新增 ${event.pendingCount} 份待审阅的记忆 / 技能草稿`);
+      }
+      return;
+    }
+    if (event.type === 'runtime/memory-warning') {
+      get().pushToast('info', event.message || '某层长期记忆超过 8KB 上限，已按行截断');
+      return;
+    }
     if (event.type === 'runtime/session-state') {
       applySessionState(event.view as SessionView);
       return;
@@ -343,6 +384,13 @@ export const useAppStore = create<AppState>((set, get) => {
     mcpServers: [],
     cronTasks: [],
     settings: null,
+
+    memoryLayers: null,
+    knownProjects: [],
+    memoryVersions: [],
+    memoryWorkspace: '',
+    drafts: [],
+    searchHits: [],
 
     toasts: [],
     busy: false,
@@ -487,14 +535,14 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
-    async submit(content) {
+    async submit(content, attachmentIds) {
       const sessionId = get().activeSessionId;
       if (!sessionId) {
         get().pushToast('error', '请先打开一个会话');
         return;
       }
       try {
-        await api.submit(sessionId, content);
+        await api.submit(sessionId, content, attachmentIds ?? []);
       } catch (err) {
         report(err);
       }
@@ -626,7 +674,10 @@ export const useAppStore = create<AppState>((set, get) => {
             .split(/[\n,]+/)
             .map((item) => item.trim())
             .filter(Boolean)
-            .map((id) => ({ id })),
+            .map((id) => ({
+              id,
+              ...(form.vision[id] === undefined ? {} : { supportsVision: form.vision[id] }),
+            })),
         });
         set({ modelForm: null });
         await get().loadModels();
@@ -760,6 +811,104 @@ export const useAppStore = create<AppState>((set, get) => {
         const next = await api.updateSettings(patch);
         set({ settings: next });
         get().pushToast('success', '设置已保存');
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    /* --------------------------- V2 记忆与草稿 --------------------------- */
+
+    async loadMemory(workspacePath) {
+      try {
+        const overview = await api.listMemory(workspacePath);
+        set({
+          memoryLayers: overview.layers,
+          knownProjects: overview.knownProjects ?? [],
+        });
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async saveMemoryLayer(scope, content) {
+      try {
+        await api.saveMemory({ scope, content, workspacePath: get().memoryWorkspace || undefined });
+        await get().loadMemory(get().memoryWorkspace || undefined);
+        await get().loadMemoryVersions(scope);
+        get().pushToast('success', '记忆已保存（已自动生成历史快照）');
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async loadMemoryVersions(scope) {
+      try {
+        const { versions } = await api.listMemoryVersions(scope, get().memoryWorkspace || undefined);
+        set({ memoryVersions: versions });
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async rollbackMemory(scope, versionId) {
+      try {
+        await api.rollbackMemory({
+          scope,
+          versionId,
+          workspacePath: get().memoryWorkspace || undefined,
+        });
+        await get().loadMemory(get().memoryWorkspace || undefined);
+        await get().loadMemoryVersions(scope);
+        get().pushToast('success', '已回滚到所选版本');
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    setMemoryWorkspace(workspacePath) {
+      set({ memoryWorkspace: workspacePath });
+      void get().loadMemory(workspacePath || undefined);
+    },
+
+    async loadDrafts(status = 'all') {
+      try {
+        const { drafts } = await api.listDrafts(status);
+        set({ drafts });
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async acceptDraft(id, payload) {
+      try {
+        const result = await api.acceptDraft(id, payload ?? {});
+        await get().loadDrafts();
+        await get().loadMemory(get().memoryWorkspace || undefined);
+        get().pushToast('success', `草稿已采纳并落盘：${result.path}`);
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async discardDraft(id) {
+      try {
+        await api.discardDraft(id);
+        await get().loadDrafts();
+        get().pushToast('success', '草稿已丢弃');
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    async searchSessions(query) {
+      const keyword = query.trim();
+      if (!keyword) {
+        set({ searchHits: [] });
+        return;
+      }
+      try {
+        const { hits } = await api.searchSessions(keyword, 10);
+        set({ searchHits: hits });
       } catch (err) {
         report(err);
       }

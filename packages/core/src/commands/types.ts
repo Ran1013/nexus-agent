@@ -18,7 +18,12 @@ export interface HostFacade {
   activateSkill(session: Session, skillName: string, args: string): Promise<string>;
   listSessions(): SessionView[];
   /** 执行一个轮次（供 /plan 等命令触发模型任务）。 */
-  runTurn(sessionId: string, prompt: string, source: 'user' | 'goal' | 'cron' | 'plugin'): Promise<void>;
+  runTurn(
+    sessionId: string,
+    prompt: string,
+    source: 'user' | 'goal' | 'cron' | 'plugin',
+    options?: { recordUserMessage?: boolean },
+  ): Promise<void>;
   setPlanPhase(session: Session, phase: 'active' | 'off'): Promise<void>;
   planState(session: Session): { phase: string; markdownPlan?: string; title?: string };
   submitPlanDecision(session: Session, decision: 'approve' | 'revise', feedback?: string): Promise<string>;

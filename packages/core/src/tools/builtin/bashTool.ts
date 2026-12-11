@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { buildSeatbeltProfile, seatbeltWrap } from '../../sandbox/seatbelt.js';
+import { containsPathToken } from '../guards.js';
 import type { ToolContext, ToolDefinition, ToolResult } from '../types.js';
 
 const SPILL_THRESHOLD_BYTES = 30 * 1024;
@@ -57,6 +58,18 @@ export const bashTool: ToolDefinition = {
 
     ctx.onProgress?.(`执行: ${cmd}`);
 
+    // 受保护路径（密钥 / 配置 / 长期记忆 / 项目记忆 / 草稿池）不得被 shell 直接触碰。
+    // Seatbelt 不可用（如非 macOS）时，围栏只能拦文件工具，这里补一道命令级拦截，
+    // 保证模型无法通过 `bash` 绕过「未经确认绝不落盘」的铁律。
+    // （守卫层已做同等的硬拦截，这里作为第二道防线保留。）
+    const protectedHit = ctx.fence.protectedPaths.find((p) => containsPathToken(cmd, p));
+    if (protectedHit) {
+      return {
+        content: `命令涉及受保护路径（${protectedHit}），已拒绝执行。记忆与草稿只能通过内核提案链路写入。`,
+        isError: true,
+      };
+    }
+
     let finalCmd = cmd;
     const seatbeltAvailable = ctx.seatbeltAvailable === true;
     if (seatbeltAvailable) {
@@ -79,6 +92,7 @@ export const bashTool: ToolDefinition = {
     if (Buffer.byteLength(combined, 'utf8') <= SPILL_THRESHOLD_BYTES) {
       return {
         content: combined,
+        isError: result.exitCode !== 0,
         metadata: { exitCode: result.exitCode, durationMs: result.durationMs },
       };
     }

@@ -9,6 +9,8 @@ import type {
   SessionView,
   ToolStepView,
 } from '@nexus/protocol';
+import type { AttachmentRef } from '@nexus/protocol';
+import type { LlmImagePart } from '../llm/types.js';
 
 type Ev = SessionEvent;
 
@@ -37,6 +39,10 @@ export interface ModelMessage {
   toolCallId?: string;
   toolCalls?: ModelToolCall[];
   reasoning?: string;
+  /** V3：user 消息携带的图片附件元数据（送模型前按需水合）。 */
+  attachments?: AttachmentRef[];
+  /** V3：水合后的图片载荷。 */
+  images?: LlmImagePart[];
 }
 
 /**
@@ -68,7 +74,11 @@ export function deriveModelMessages(events: Ev[]): ModelMessage[] {
 
   for (const e of slice) {
     if (isType(e, 'user/message')) {
-      messages.push({ role: 'user', content: e.content });
+      messages.push({
+        role: 'user',
+        content: e.content,
+        attachments: e.attachments ?? [],
+      });
     } else if (isType(e, 'assistant/message')) {
       const msg: ModelMessage = { role: 'assistant', content: e.content };
       if (e.reasoning) msg.reasoning = e.reasoning;
@@ -160,6 +170,8 @@ export function projectSessionView(
         content: e.content,
         toolSteps: [],
         source: e.source,
+        attachments: e.attachments ?? [],
+        origin: e.origin,
         timestamp: e.timestamp,
       });
     } else if (isType(e, 'assistant/message')) {
@@ -170,6 +182,7 @@ export function projectSessionView(
         reasoning: e.reasoning,
         toolSteps: [],
         source: 'user',
+        attachments: [],
         timestamp: e.timestamp,
       };
       messages.push(view);
@@ -193,6 +206,7 @@ export function projectSessionView(
           role: 'assistant',
           content: '',
           toolSteps: [step],
+          attachments: [],
           timestamp: e.timestamp,
         };
         messages.push(holder);

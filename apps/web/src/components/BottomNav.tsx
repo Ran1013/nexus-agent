@@ -1,9 +1,10 @@
-import { Boxes, MessageSquare, Settings, Timer } from 'lucide-react';
+import { Boxes, Brain, MessageSquare, Settings, Timer } from 'lucide-react';
 import { useAppStore, type NavKey } from '../store/appStore';
 import { cn } from '../lib/utils';
 
 const ITEMS: Array<{ key: NavKey; label: string; icon: typeof MessageSquare }> = [
   { key: 'chat', label: '对话', icon: MessageSquare },
+  { key: 'memory', label: '记忆', icon: Brain },
   { key: 'cron', label: '定时任务', icon: Timer },
   { key: 'capabilities', label: '能力中心', icon: Boxes },
   { key: 'settings', label: '全局设置', icon: Settings },
@@ -12,6 +13,8 @@ const ITEMS: Array<{ key: NavKey; label: string; icon: typeof MessageSquare }> =
 export function BottomNav() {
   const nav = useAppStore((s) => s.nav);
   const navigate = useAppStore((s) => s.navigate);
+  const drafts = useAppStore((s) => s.drafts);
+  const pendingDrafts = drafts.filter((draft) => draft.status === 'pending').length;
 
   return (
     <nav
@@ -39,6 +42,15 @@ export function BottomNav() {
           >
             <Icon size={16} />
             {item.label}
+            {item.key === 'memory' && pendingDrafts > 0 ? (
+              <span
+                className="ml-1 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-bold text-white"
+                style={{ background: 'var(--app-danger)' }}
+                title={`${pendingDrafts} 份待审阅草稿`}
+              >
+                {pendingDrafts}
+              </span>
+            ) : null}
           </button>
         );
       })}

@@ -35,26 +35,64 @@ export class PathFence {
   readonly stateRoot: string;
   readonly workspaceRoot: string;
   readonly tmpDir: string;
+  /**
+   * 未做 realpath 解析的状态根目录。
+   *
+   * macOS 的 os.tmpdir()（/var/folders/...）是指向 /private/var/folders/... 的软链接，
+   * 构造时 stateRoot 被解析成真实路径；这里保留原始别名，
+   * 用于受保护路径表的「双份前缀」比对与命令级拦截。
+   */
+  readonly rawStateRoot: string;
 
   constructor(options: PathFenceOptions) {
-    this.stateRoot = realpathSafe(path.resolve(options.stateRoot));
+    this.rawStateRoot = path.resolve(options.stateRoot);
+    this.stateRoot = realpathSafe(this.rawStateRoot);
     this.workspaceRoot = realpathSafe(path.resolve(options.workspaceRoot));
     this.tmpDir = realpathSafe(path.resolve(options.tmpDir ?? os.tmpdir()));
   }
 
-  /** 绝对禁区。 */
+  /**
+   * 绝对禁区。
+   *
+   * 除密钥 / 配置目录外，V2 追加了三块「只能由内核写入」的区域：
+   * 长期记忆、项目私有记忆、草稿池。模型在任何权限预设下都不得直接读写，
+   * 记忆与技能只能经「草稿 → 用户确认 → 内核落盘」链路变更。
+   */
   get protectedPaths(): string[] {
-    return [
+    const out: string[] = [
       path.join(this.stateRoot, 'secrets'),
       path.join(this.stateRoot, 'config'),
       path.join(this.stateRoot, 'daemon.json'),
+      path.join(this.stateRoot, 'memory'),
+      path.join(this.stateRoot, 'projects'),
+      path.join(this.stateRoot, 'drafts'),
+      // V3：图片附件仓库与通道运行态目录，只能由内核写入
+      path.join(this.stateRoot, 'attachments'),
+      path.join(this.stateRoot, 'channels'),
     ];
+    // 软链接别名（macOS /var → /private/var）必须一并纳入受保护前缀，
+    // 否则同一目录会被 Seatbelt profile 与同步判定当成两个不同路径。
+    if (this.rawStateRoot !== this.stateRoot) {
+      for (const rel of [
+        'secrets',
+        'config',
+        'daemon.json',
+        'memory',
+        'projects',
+        'drafts',
+        'attachments',
+        'channels',
+      ]) {
+        out.push(path.join(this.rawStateRoot, rel));
+      }
+    }
+    return out;
   }
 
   /** 高敏凭据区。 */
   get sensitivePaths(): string[] {
     const home = os.homedir();
-    return [
+    const raw = [
       path.join(home, '.ssh'),
       path.join(home, '.aws'),
       path.join(home, '.config', 'gcloud'),
@@ -62,6 +100,14 @@ export class PathFence {
       path.join(home, '.netrc'),
       path.join(home, '.docker', 'config.json'),
     ];
+    // 同时纳入真实路径，避免软链接别名绕过高敏区判定
+    const out: string[] = [];
+    for (const p of raw) {
+      out.push(p);
+      const real = realpathSafe(p);
+      if (real !== p) out.push(real);
+    }
+    return out;
   }
 
   /**
@@ -85,25 +131,55 @@ export class PathFence {
     }
   }
 
+  /**
+   * 同步版真实路径解析：向上查找最近的**已存在**祖先并 realpath，再拼回剩余子路径。
+   *
+   * 同步方法（checkRead / checkWrite / isProtected / isSensitive）必须在同一次调用里
+   * 完成归一，否则 macOS 的 /var/folders → /private/var/folders 软链接会让
+   * 「同一目录」被判定成两个不同路径。
+   */
+  resolveRealSync(targetPath: string): string {
+    const abs = path.isAbsolute(targetPath)
+      ? path.resolve(targetPath)
+      : path.resolve(this.workspaceRoot, targetPath);
+    let current = abs;
+    const trailing: string[] = [];
+    for (;;) {
+      try {
+        const real = fs.realpathSync(current);
+        return trailing.length > 0 ? path.join(real, ...trailing.reverse()) : real;
+      } catch {
+        const parent = path.dirname(current);
+        if (parent === current) return abs;
+        trailing.push(path.basename(current));
+        current = parent;
+      }
+    }
+  }
+
   isInside(target: string, root: string): boolean {
     const rel = path.relative(root, target);
     return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
   }
 
   isProtected(absPath: string): boolean {
-    return this.protectedPaths.some((p) => this.isInside(absPath, p));
+    const real = this.resolveRealSync(absPath);
+    return this.protectedPaths.some((p) => this.isInside(real, p));
   }
 
   isSensitive(absPath: string): boolean {
-    return this.sensitivePaths.some((p) => this.isInside(absPath, p));
+    const real = this.resolveRealSync(absPath);
+    return this.sensitivePaths.some((p) => this.isInside(real, p));
   }
 
   /** 读权限判定。 */
   checkRead(absPath: string, preset: PermissionPreset): PathVerdict {
-    if (this.isProtected(absPath)) {
+    // 入口统一归一：软链接别名（macOS /var → /private/var）必须先解析再比对
+    const real = this.resolveRealSync(absPath);
+    if (this.isProtected(real)) {
       return { kind: 'deny', path: absPath, reason: '路径位于受保护区域，禁止访问' };
     }
-    if (this.isSensitive(absPath) && preset !== 'danger-full-access') {
+    if (this.isSensitive(real) && preset !== 'danger-full-access') {
       return {
         kind: 'approve',
         path: absPath,
@@ -115,10 +191,12 @@ export class PathFence {
 
   /** 写权限判定。 */
   checkWrite(absPath: string, preset: PermissionPreset): PathVerdict {
-    if (this.isProtected(absPath)) {
+    // 入口统一归一：软链接别名（macOS /var → /private/var）必须先解析再比对
+    const real = this.resolveRealSync(absPath);
+    if (this.isProtected(real)) {
       return { kind: 'deny', path: absPath, reason: '路径位于受保护区域，禁止写入' };
     }
-    if (this.isSensitive(absPath)) {
+    if (this.isSensitive(real)) {
       return { kind: 'deny', path: absPath, reason: '高敏凭据区永远禁止写入' };
     }
     if (preset === 'danger-full-access') return { kind: 'allow', path: absPath };
@@ -130,7 +208,7 @@ export class PathFence {
       };
     }
     // workspace-write
-    if (this.isInside(absPath, this.workspaceRoot) || this.isInside(absPath, this.tmpDir)) {
+    if (this.isInside(real, this.workspaceRoot) || this.isInside(real, this.tmpDir)) {
       return { kind: 'allow', path: absPath };
     }
     return {
