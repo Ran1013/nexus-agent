@@ -431,6 +431,7 @@ export class HarnessHost implements HostFacade {
       this.paths.draftsDir,
       this.paths.attachmentsDir,
       this.paths.channelsDataDir,
+      this.paths.knowledgeDir,
     ]) {
       await fsp.mkdir(dir, { recursive: true });
     }
@@ -910,7 +911,7 @@ export class HarnessHost implements HostFacade {
     if (ids.length === 0) return [];
     if (ids.length > MAX_ATTACHMENTS_PER_MESSAGE) {
       throw new ValidationError(
-        `单条消息最多携带 ${MAX_ATTACHMENTS_PER_MESSAGE} 张图片（当前 ${ids.length} 张）`,
+        `单条消息最多携带 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件（当前 ${ids.length} 个）`,
       );
     }
     const out: AttachmentRef[] = [];

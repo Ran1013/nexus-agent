@@ -63,6 +63,10 @@ export const SessionCreatedEventSchema = z.object({
   workspacePath: z.string(),
   title: z.string().optional(),
   parentSessionId: z.string().optional(),
+  /** V7：分支来源会话 id（历史日志缺省，天然向后兼容）。 */
+  forkedFromSessionId: z.string().optional(),
+  /** V7：分支截断点（源会话事件 seq）。 */
+  forkedFromEventSeq: z.number().int().nonnegative().optional(),
   /** V4：会话绑定的执行环境（历史会话缺省为本地）。 */
   environment: SessionEnvironmentSchema.default({ kind: 'local' }),
 });

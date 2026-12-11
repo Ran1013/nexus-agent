@@ -9,3 +9,4 @@ export * from './channels.js';
 export * from './checkpoints.js';
 export * from './ssh.js';
 export * from './usage.js';
+export * from './knowledge.js';

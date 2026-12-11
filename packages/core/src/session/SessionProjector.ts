@@ -183,6 +183,7 @@ export function projectSessionView(
         source: e.source,
         attachments: e.attachments ?? [],
         origin: e.origin,
+        eventSeq: e.seq,
         timestamp: e.timestamp,
       });
     } else if (isType(e, 'assistant/message')) {
@@ -194,6 +195,7 @@ export function projectSessionView(
         toolSteps: [],
         source: 'user',
         attachments: [],
+        eventSeq: e.seq,
         timestamp: e.timestamp,
       };
       messages.push(view);
@@ -218,6 +220,7 @@ export function projectSessionView(
           content: '',
           toolSteps: [step],
           attachments: [],
+          eventSeq: e.seq,
           timestamp: e.timestamp,
         };
         messages.push(holder);
@@ -349,6 +352,8 @@ export function projectSessionView(
     pendingApproval,
     pendingQuestion,
     parentSessionId: created?.parentSessionId ?? null,
+    forkedFromSessionId: created?.forkedFromSessionId ?? null,
+    forkedFromEventSeq: created?.forkedFromEventSeq ?? null,
     environment,
     checkpoints: checkpoints.reverse(),
     ...(options?.usageSummary ? { usageSummary: options.usageSummary } : {}),
@@ -397,6 +402,8 @@ export function projectSessionSummary(sessionId: string, events: Ev[]): SessionS
     messageCount: view.messages.length,
     hasPendingApproval: view.pendingApproval !== null,
     parentSessionId: view.parentSessionId,
+    forkedFromSessionId: view.forkedFromSessionId,
+    forkedFromEventSeq: view.forkedFromEventSeq,
     environment: view.environment,
   };
 }

@@ -48,6 +48,8 @@ export const MessageViewSchema = z.object({
   origin: MessageOriginSchema.optional(),
   /** V4：触发了检查点的轮次可在消息气泡旁直接展示「回滚到此轮前」。 */
   checkpointId: z.string().optional(),
+  /** V7：该消息在 log.jsonl 中的 seq（供精准 Fork 使用）。 */
+  eventSeq: z.number().int().nonnegative().optional(),
   timestamp: z.string(),
 });
 export type MessageView = z.infer<typeof MessageViewSchema>;
@@ -84,6 +86,10 @@ export const SessionViewSchema = z.object({
   checkpoints: z.array(CheckpointSummarySchema).default([]),
   /** V5：本会话的 Token / 费用预算快照（未产生用量时为 undefined）。 */
   usageSummary: SessionBudgetSnapshotSchema.optional(),
+  /** V7：分支来源会话 id（非分支会话为 null）。 */
+  forkedFromSessionId: z.string().nullable().default(null),
+  /** V7：分支截断点（源会话事件 seq，非分支会话为 null）。 */
+  forkedFromEventSeq: z.number().int().nonnegative().nullable().default(null),
 });
 export type SessionView = z.infer<typeof SessionViewSchema>;
 
@@ -100,6 +106,10 @@ export const SessionSummarySchema = z.object({
   parentSessionId: z.string().nullable().default(null),
   /** V4：会话绑定的执行环境。 */
   environment: SessionEnvironmentSchema.default({ kind: 'local' }),
+  /** V7：分支来源会话 id（非分支会话为 null）。 */
+  forkedFromSessionId: z.string().nullable().default(null),
+  /** V7：分支截断点（源会话事件 seq，非分支会话为 null）。 */
+  forkedFromEventSeq: z.number().int().nonnegative().nullable().default(null),
 });
 export type SessionSummary = z.infer<typeof SessionSummarySchema>;
 
@@ -113,6 +123,17 @@ export const CreateSessionRequestSchema = z.object({
   environment: SessionEnvironmentSchema.optional(),
 });
 export type CreateSessionRequest = z.infer<typeof CreateSessionRequestSchema>;
+
+/** V7：会话分叉请求。 */
+export const ForkSessionRequestSchema = z.object({
+  /** 按消息序号分叉（0 起，指向该消息）。 */
+  atMessageIndex: z.number().int().nonnegative().optional(),
+  /** 按事件 seq 分叉（更精准）。 */
+  atEventSeq: z.number().int().nonnegative().optional(),
+  /** 分支会话标题（缺省为「原标题 (分支)」）。 */
+  title: z.string().optional(),
+});
+export type ForkSessionRequest = z.infer<typeof ForkSessionRequestSchema>;
 
 /**
  * 提交消息请求。
