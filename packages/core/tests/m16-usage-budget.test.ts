@@ -405,6 +405,76 @@ describe('V5 M2：Token/费用账本与分级预算熔断', () => {
     expect(read.content).toContain('受保护区域');
   });
 
+  it('兼容性：历史 V1–V4 配置（无 modelRouting / budget 字段）零报错加载', async () => {
+    const stateRoot = tempDir('nexus-v5-legacy-state-');
+    const workspace = tempDir('nexus-v5-legacy-ws-');
+    // 模拟历史 settings.json：完全没有 V5 新字段
+    fs.mkdirSync(path.join(stateRoot, 'config'), { recursive: true });
+    fs.writeFileSync(
+      path.join(stateRoot, 'config', 'settings.json'),
+      JSON.stringify({
+        defaultProviderId: 'p1',
+        defaultModelId: 'gpt-4o',
+        defaultPermissionPreset: 'workspace-write',
+        stepBudget: 24,
+        seatbeltEnabled: true,
+        defaultMaxRounds: 50,
+        distillEnabled: true,
+        distillMinToolCalls: 8,
+        auxiliaryProviderId: null,
+        auxiliaryModelId: null,
+        checkpointsEnabled: true,
+        checkpointMaxPerProject: 20,
+        checkpointMaxFileSizeMb: 10,
+        checkpointMaxTotalSizeMb: 500,
+      }),
+    );
+    // 模拟历史 models.json：模型描述符没有单价字段
+    fs.writeFileSync(
+      path.join(stateRoot, 'config', 'models.json'),
+      JSON.stringify({
+        providers: {
+          p1: {
+            id: 'p1',
+            name: 'P1',
+            protocol: 'openai',
+            baseUrl: 'http://127.0.0.1:0/v1',
+            headers: {},
+            models: [{ id: 'gpt-4o' }],
+            enabled: true,
+          },
+        },
+      }),
+    );
+
+    const provider = new ScriptedProvider([
+      [
+        { type: 'text', text: '兼容回复' },
+        { type: 'usage', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } },
+        { type: 'done', stopReason: 'stop' },
+      ],
+    ]);
+    const host = await HarnessHost.create({
+      stateRoot,
+      workspaceRoot: workspace,
+      providerFactory: () => provider,
+    });
+
+    const loaded = host.config.readSettings();
+    expect(loaded.modelRouting).toEqual({ fast: null, reasoning: null, fallback: null });
+    expect(loaded.budget.sessionCostLimitUsd).toBeNull();
+    expect(loaded.budget.warningThreshold).toBe(0.8);
+
+    const session = await host.createSession({ mode: 'build', workspacePath: workspace });
+    await host.runTurn(session.id, '历史会话也要能正常跑', 'user');
+    const messages = session.events.filter((e) => e.type === 'assistant/message');
+    expect(messages.length).toBeGreaterThan(0);
+    // 未命中单价的模型费用记为 null，绝不报错
+    const records = await host.usageLedger.listSessionRecords(session.id);
+    expect(records.length).toBeGreaterThan(0);
+    expect(records[0]?.estimatedCostUsd).not.toBeUndefined();
+  });
+
   it('账本：子 Agent 的消耗归属到父会话统一聚合', async () => {
     const { host, workspace } = await makeHost();
     const session = await host.createSession({ mode: 'build', workspacePath: workspace });
