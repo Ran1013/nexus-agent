@@ -44,6 +44,9 @@ import { BudgetGuard, sumBudgetExtensions } from '../usage/BudgetGuard.js';
 import { estimateUsageCost } from '../usage/pricing.js';
 import { registerBudgetCommand } from '../commands/budgetCommands.js';
 import { registerSessionCommands } from '../commands/sessionCommands.js';
+import { registerKnowledgeCommand } from '../commands/knowledgeCommands.js';
+import { kbListTool, kbSearchTool } from '../tools/builtin/knowledgeTools.js';
+import { KnowledgeStore } from '../knowledge/KnowledgeStore.js';
 import { Session } from './Session.js';
 import { SlashCommandRegistry, type HostFacade, type SlashCommandContext } from '../commands/types.js';
 import { registerBasicCommands } from '../commands/basicCommands.js';
@@ -153,6 +156,8 @@ export class HarnessHost implements HostFacade {
   readonly distillEngine: DistillEngine;
   /** V3：多模态图片附件仓库。 */
   readonly attachmentStore: AttachmentStore;
+  /** V7：纯 TS 离线本地知识库。 */
+  readonly knowledgeStore: KnowledgeStore;
   /** V3：外部通道管理器（飞书等）。 */
   readonly channels: ChannelManager;
   /** V4：零侵入影子快照管理器。 */
@@ -256,7 +261,7 @@ export class HarnessHost implements HostFacade {
         await this.recordUsage(child, usage, 'subagent');
       },
     });
-    for (const tool of [...fileTools, bashTool, askUserTool, planSubmitTool, skillReadTool, spawnSubagentTool, goalManageTool, readAttachmentTool]) {
+    for (const tool of [...fileTools, bashTool, askUserTool, planSubmitTool, skillReadTool, spawnSubagentTool, goalManageTool, readAttachmentTool, kbListTool, kbSearchTool]) {
       this.registry.register(tool);
     }
     registerBasicCommands(this.commands);
@@ -265,6 +270,7 @@ export class HarnessHost implements HostFacade {
     this.registerRollbackCommand();
     this.registerBudgetCommand();
     registerSessionCommands(this.commands);
+    this.registerKnowledgeCommand();
 
     this.goalDriver = new GoalDriver({
       runTurn: (sessionId, prompt) => this.runTurn(sessionId, prompt, 'goal'),
@@ -318,6 +324,10 @@ export class HarnessHost implements HostFacade {
     /* --------------------------- V3 附件仓库 --------------------------- */
 
     this.attachmentStore = new AttachmentStore({ rootDir: this.paths.attachmentsDir });
+
+    /* --------------------------- V7 离线知识库 --------------------------- */
+
+    this.knowledgeStore = new KnowledgeStore({ rootDir: this.paths.knowledgeDir });
 
     /* --------------------------- V4 快照与变更审查 --------------------------- */
 
@@ -579,6 +589,29 @@ export class HarnessHost implements HostFacade {
   /**
    * 注册内置 `/rollback` 斜杠命令（CLI / Web / 飞书三端共用）。
    */
+  /** V7：注册 `/kb` 知识库命令。 */
+  private registerKnowledgeCommand(): void {
+    registerKnowledgeCommand(this.commands, {
+      list: () => this.knowledgeStore.list(),
+      search: (query, collectionId) =>
+        this.knowledgeStore.search(query, {
+          ...(collectionId ? { collectionIds: [collectionId] } : {}),
+        }),
+      sync: async (id) => {
+        if (id) {
+          const result = await this.knowledgeStore.sync(id);
+          return [result];
+        }
+        const collections = await this.knowledgeStore.list();
+        const results = [];
+        for (const collection of collections) {
+          results.push(await this.knowledgeStore.sync(collection.id));
+        }
+        return results;
+      },
+    });
+  }
+
   private registerRollbackCommand(): void {
     registerRollbackCommand(this.commands, {
       listCheckpoints: async ({ session }) =>
@@ -1133,6 +1166,7 @@ export class HarnessHost implements HostFacade {
       stepBudget: this.config.readSettings().stepBudget,
       seatbeltAvailable: this.seatbeltAvailable,
       attachmentStore: this.attachmentStore,
+      knowledgeStore: this.knowledgeStore,
       supportsVision: this.supportsVision(session),
       providerId: session.providerId ?? undefined,
       checkpoints: this.checkpoints,

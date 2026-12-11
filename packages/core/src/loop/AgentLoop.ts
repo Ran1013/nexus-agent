@@ -48,6 +48,8 @@ export interface AgentLoopOptions {
   seatbeltAvailable?: boolean;
   /** V3：图片附件仓库（用于把历史附件水合为 Base64 视觉载荷）。 */
   attachmentStore?: import('../attachments/AttachmentStore.js').AttachmentStore;
+  /** V7：离线知识库（供 kb_list / kb_search 工具检索）。 */
+  knowledgeStore?: import('../knowledge/KnowledgeStore.js').KnowledgeStore;
   /** V3：当前会话模型是否支持视觉识图。 */
   supportsVision?: boolean;
   /** V3：当前会话模型 id（用于非视觉拦截提示）。 */
@@ -695,6 +697,7 @@ export class AgentLoop {
         seatbeltAvailable: this.options.seatbeltAvailable,
         checkpoints: this.options.checkpoints,
         attachmentStore: this.options.attachmentStore,
+        knowledgeStore: this.options.knowledgeStore,
         turnId,
         plan: this.options.plan,
         skills: this.options.skillLoader,

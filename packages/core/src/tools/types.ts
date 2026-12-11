@@ -10,6 +10,7 @@ import type { GoalDriver } from '../goal/GoalDriver.js';
 import type { Session } from '../host/Session.js';
 import type { CheckpointManager } from '../checkpoints/CheckpointManager.js';
 import type { AttachmentStore } from '../attachments/AttachmentStore.js';
+import type { KnowledgeStore } from '../knowledge/KnowledgeStore.js';
 
 export class ToolDeniedError extends Error {
   constructor(message: string) {
@@ -67,6 +68,8 @@ export interface ToolContext {
   checkpoints?: CheckpointManager;
   /** V6：附件仓库（供 `read_attachment` 工具读取文档提取文本）。 */
   attachmentStore?: AttachmentStore;
+  /** V7：离线知识库（供 `kb_list` / `kb_search` 工具检索）。 */
+  knowledgeStore?: KnowledgeStore;
   /** V4：当前轮次 id（同一轮最多产生一个检查点）。 */
   turnId?: string;
   onProgress?: (detail: string) => void;
