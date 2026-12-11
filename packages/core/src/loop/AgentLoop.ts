@@ -214,7 +214,13 @@ export class AgentLoop {
 
         // V5：预算闸门 —— 每次 LLM 调用之前检查，超限立即优雅结束本轮。
         if (this.options.beforeLlmCall) {
-          const gate = await this.options.beforeLlmCall();
+          // 预算闸门自身出错时**放行**（记账故障绝不能阻断正常对话）
+          let gate: import('../usage/BudgetGuard.js').BudgetCallGate = { allowed: true };
+          try {
+            gate = await this.options.beforeLlmCall();
+          } catch {
+            gate = { allowed: true };
+          }
           if (!gate.allowed) {
             const exceeded = gate.exceeded;
             const dimension = exceeded?.dimension ?? 'session_cost';
@@ -353,7 +359,11 @@ export class AgentLoop {
             };
             const estimatedCostUsd = this.options.estimateCost?.(callUsage) ?? null;
             const finalUsage = { ...callUsage, estimatedCostUsd };
-            await this.options.onUsage?.(finalUsage);
+            try {
+              await this.options.onUsage?.(finalUsage);
+            } catch {
+              // 用量记账失败绝不能影响本轮对话（账本只是可观测性，不是一致性依赖）
+            }
             usagePayload = { ...usage, ...effectiveModel, estimatedCostUsd };
           }
         } catch (err) {

@@ -163,6 +163,14 @@ export const ProviderUpsertRequestSchema = z.object({
         supportsTools: z.boolean().optional(),
         supportsReasoning: z.boolean().optional(),
         supportsVision: z.boolean().optional(),
+        /** V5：输入单价（USD / 100 万 Token）。 */
+        inputPricePer1M: z.number().nonnegative().optional(),
+        /** V5：输出单价（USD / 100 万 Token）。 */
+        outputPricePer1M: z.number().nonnegative().optional(),
+        /** V5：缓存命中单价（USD / 100 万 Token）。 */
+        cacheReadPricePer1M: z.number().nonnegative().optional(),
+        /** V5：缓存写入单价（USD / 100 万 Token）。 */
+        cacheWritePricePer1M: z.number().nonnegative().optional(),
       }),
     )
     .optional(),

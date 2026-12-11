@@ -701,7 +701,7 @@ export class HarnessHost implements HostFacade {
   }
 
   /** 计算并缓存会话预算快照（同时推送 SSE 会话状态）。 */
-  private async refreshSessionUsage(session: Session): Promise<SessionBudgetSnapshot> {
+  async refreshSessionUsage(session: Session): Promise<SessionBudgetSnapshot> {
     const totals = await this.sessionUsageTotals(session);
     const extensions = sumBudgetExtensions(session.events);
     const dailyCostUsd = await this.usageLedger.getDailyCostUsd();

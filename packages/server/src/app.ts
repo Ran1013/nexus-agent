@@ -18,6 +18,9 @@ import {
   QuestionAnswerRequestSchema,
   RollbackRequestSchema,
   SettingsSchema,
+  ExtendBudgetRequestSchema,
+  UsageSummaryResponseSchema,
+  SessionBudgetSnapshotSchema,
   SshProfileSchema,
   SubmitRequestSchema,
   TestModelRequestSchema,
@@ -319,6 +322,11 @@ export function createApp(options: AppOptions): Hono {
         supportsTools: m.supportsTools ?? true,
         supportsReasoning: m.supportsReasoning ?? false,
         supportsVision: m.supportsVision,
+        // V5：单价（USD / 100 万 Token），留空时回退内置价表
+        inputPricePer1M: m.inputPricePer1M,
+        outputPricePer1M: m.outputPricePer1M,
+        cacheReadPricePer1M: m.cacheReadPricePer1M,
+        cacheWritePricePer1M: m.cacheWritePricePer1M,
       })),
       enabled: body.enabled ?? existing?.enabled ?? true,
     });
@@ -762,6 +770,61 @@ export function createApp(options: AppOptions): Hono {
     await host.checkpoints.clear();
     const status = await host.checkpoints.status();
     return c.json(CheckpointStoreStatusSchema.parse(status));
+  });
+
+  /* --------------------------- V5 用量与预算 --------------------------- */
+
+  app.get('/api/usage/summary', async (c) => {
+    const daysRaw = Number(c.req.query('days') ?? 7);
+    const days = Number.isFinite(daysRaw) ? Math.max(1, Math.min(365, Math.trunc(daysRaw))) : 7;
+    const summary = await host.usageLedger.querySummary({ days });
+    return c.json(UsageSummaryResponseSchema.parse(summary));
+  });
+
+  app.get('/api/sessions/:id/usage', async (c) => {
+    const session = host.getSession(c.req.param('id'));
+    if (!session) return c.json({ error: '会话不存在' }, 404);
+    const budget = await host.budgetSnapshot(session);
+    const records = await host.usageLedger.listSessionRecords(session.id);
+    return c.json({
+      budget: SessionBudgetSnapshotSchema.parse(budget),
+      records: records.map((record) => ({
+        timestamp: record.timestamp,
+        role: record.role,
+        source: record.source,
+        providerId: record.providerId,
+        modelId: record.modelId,
+        fallbackFrom: record.fallbackFrom,
+        inputTokens: record.inputTokens,
+        outputTokens: record.outputTokens,
+        cacheReadTokens: record.cacheReadTokens,
+        totalTokens: record.totalTokens,
+        estimatedCostUsd: record.estimatedCostUsd,
+      })),
+    });
+  });
+
+  app.post('/api/sessions/:id/budget/extend', async (c) => {
+    const session = host.getSession(c.req.param('id'));
+    if (!session) return c.json({ error: '会话不存在' }, 404);
+    const parsed = ExtendBudgetRequestSchema.safeParse(
+      await c.req.json().catch(() => ({})),
+    );
+    if (!parsed.success) {
+      return c.json({ error: '追加额度参数非法：必须至少提供一项大于 0 的额度' }, 400);
+    }
+    await session.append({
+      type: 'budget/extended',
+      extraCostUsd: parsed.data.extraCostUsd ?? 0,
+      extraTokens: parsed.data.extraTokens ?? 0,
+      note: parsed.data.note,
+    });
+    const budget = await host.refreshSessionUsage(session);
+    return c.json({
+      ok: true,
+      budget: SessionBudgetSnapshotSchema.parse(budget),
+      view: session.view(),
+    });
   });
 
   /* --------------------------- V4 远程 SSH 主机档案 --------------------------- */
