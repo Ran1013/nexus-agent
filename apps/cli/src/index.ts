@@ -51,6 +51,8 @@ async function main(): Promise<void> {
     .description('Nexus Agent —— 本地可扩展 AI Agent 工具（CLI + 本地 Web 双入口）')
     .version('1.0.0')
     .option('--chat', '进入不绑定项目的纯普通对话')
+    .option('--ssh <profileId>', '绑定指定的远程 SSH 主机档案启动会话')
+    .option('--cwd <path>', '覆盖会话工作目录（配合 --ssh 使用时为远端路径）')
     .option('--state-root <path>', '覆盖状态目录（默认 ~/.nexus-agent）');
 
   // 所有子命令与默认动作都必须在执行前解析出正确的状态目录，
@@ -66,15 +68,31 @@ async function main(): Promise<void> {
     const connection = await ensureDaemon(stateRoot);
     const client = new NexusClient(connection);
     const chat = program.opts().chat === true;
+    const sshProfileId = program.opts().ssh as string | undefined;
+    const cwdOverride = program.opts().cwd as string | undefined;
     const created = await client.createSession({
       mode: chat ? 'chat' : 'build',
-      workspacePath: chat ? undefined : process.cwd(),
-      title: chat ? '普通对话' : path.basename(process.cwd()),
+      workspacePath: sshProfileId
+        ? cwdOverride
+        : chat
+          ? undefined
+          : (cwdOverride ?? process.cwd()),
+      title: sshProfileId
+        ? `SSH ${sshProfileId}`
+        : chat
+          ? '普通对话'
+          : path.basename(process.cwd()),
+      environment: sshProfileId ? { kind: 'ssh', profileId: sshProfileId } : undefined,
     });
+    const label = sshProfileId
+      ? `[SSH ${sshProfileId}:${created.workspacePath}]`
+      : chat
+        ? '（普通对话）'
+        : created.workspacePath;
     await runInteractive({
       client,
       session: created,
-      workspacePath: chat ? '（普通对话）' : process.cwd(),
+      workspacePath: label,
     });
   });
 
@@ -82,18 +100,21 @@ async function main(): Promise<void> {
     .command('run')
     .description('单次非交互执行')
     .argument('<prompt...>', '要执行的指令')
+    .option('--ssh <profileId>', '在指定的远程 SSH 主机上执行')
+    .option('--cwd <path>', '远端工作目录（配合 --ssh 使用）')
     .option(
       '-i, --image <path>',
       '附带一张本地图片（可重复指定，最多 4 张）',
       (value: string, previous: string[]) => [...previous, value],
       [] as string[],
     )
-    .action(async (promptParts: string[], options: { image?: string[] }) => {
+    .action(async (promptParts: string[], options: { image?: string[]; ssh?: string; cwd?: string }) => {
       const client = await connect();
       const session = await client.createSession({
         mode: 'build',
-        workspacePath: process.cwd(),
-        title: '单次执行',
+        workspacePath: options.ssh ? options.cwd : (options.cwd ?? process.cwd()),
+        title: options.ssh ? `SSH ${options.ssh}` : '单次执行',
+        environment: options.ssh ? { kind: 'ssh', profileId: options.ssh } : undefined,
       });
 
       // V3：先上传本地图片，拿到 attachmentIds 后连同文本一起提交
@@ -270,6 +291,172 @@ async function main(): Promise<void> {
         }
       },
     );
+
+  const ssh = program.command('ssh').description('远程 SSH 主机档案管理');
+  ssh
+    .command('list')
+    .description('列出已配置的 SSH 主机档案')
+    .action(async () => {
+      const client = await connect();
+      const { profiles } = await client.listSshProfiles();
+      if (profiles.length === 0) {
+        console.log(chalk.yellow('尚未配置任何 SSH 主机档案。'));
+        return;
+      }
+      for (const profile of profiles) {
+        console.log(
+          chalk.bold(`${profile.name} (${profile.id})`) +
+            `  ${profile.username ? `${profile.username}@` : ''}${profile.host}:${profile.port}` +
+            `  认证=${profile.authMode}` +
+            `  默认目录=${profile.defaultWorkspacePath}` +
+            `  私钥=${profile.hasPrivateKey ? (profile.maskedPrivateKey ?? '已配置') : '未配置'}`,
+        );
+      }
+    });
+  ssh
+    .command('add')
+    .description('新增或更新 SSH 主机档案')
+    .argument('[id]', '主机档案 ID')
+    .option('--name <name>', '显示名称')
+    .option('--host <host>', '主机名或 IP（禁止以 - 开头）')
+    .option('--port <port>', '端口（默认 22）')
+    .option('--username <user>', '用户名')
+    .option('--auth-mode <mode>', '认证方式：agent / keyFile / pastedKey')
+    .option('--key-file <path>', '本机私钥路径（keyFile 模式）')
+    .option('--private-key <pem>', '粘贴的 PEM 私钥（pastedKey 模式，加密存储）')
+    .option('--workspace <path>', '默认远端工作目录（默认 ~）')
+    .option('--timeout <sec>', '连接超时秒数（默认 15）')
+    .action(async (id: string | undefined, options: {
+      name?: string;
+      host?: string;
+      port?: string;
+      username?: string;
+      authMode?: string;
+      keyFile?: string;
+      privateKey?: string;
+      workspace?: string;
+      timeout?: string;
+    }) => {
+      const client = await connect();
+      const profileId =
+        id ?? String((await text({ message: '主机档案 ID（如 prod）' })) ?? '');
+      if (!profileId) return;
+      const name =
+        options.name ?? String((await text({ message: '显示名称', defaultValue: profileId })) ?? profileId);
+      const host =
+        options.host ?? String((await text({ message: '主机名或 IP（禁止以 - 开头）' })) ?? '');
+      if (!host) {
+        console.log(chalk.red('缺少主机名。'));
+        process.exitCode = 1;
+        return;
+      }
+      const portRaw =
+        options.port ?? String((await text({ message: '端口', defaultValue: '22' })) ?? '22');
+      const username =
+        options.username ?? String((await text({ message: '用户名（留空表示不用）' })) ?? '');
+      const authMode =
+        options.authMode ??
+        String(
+          (await select({
+            message: '认证方式',
+            options: [
+              { value: 'agent', label: 'SSH Agent / ~/.ssh/config 别名' },
+              { value: 'keyFile', label: '本机私钥文件路径' },
+              { value: 'pastedKey', label: '粘贴 PEM 私钥（加密存储）' },
+            ],
+          })) ?? 'agent',
+        );
+      const keyFilePath =
+        options.keyFile ??
+        (authMode === 'keyFile'
+          ? String((await text({ message: '本机私钥路径（如 ~/.ssh/id_ed25519）' })) ?? '')
+          : undefined);
+      const privateKey =
+        options.privateKey ??
+        (authMode === 'pastedKey'
+          ? String((await text({ message: '粘贴 PEM 私钥内容' })) ?? '')
+          : undefined);
+      const defaultWorkspacePath =
+        options.workspace ??
+        String((await text({ message: '默认远端工作目录', defaultValue: '~' })) ?? '~');
+      await client.saveSshProfile(profileId, {
+        id: profileId,
+        name,
+        host,
+        port: Number(portRaw) || 22,
+        username: username || undefined,
+        authMode: authMode as 'agent' | 'keyFile' | 'pastedKey',
+        keyFilePath,
+        privateKey,
+        defaultWorkspacePath,
+        connectTimeoutSec: Number(options.timeout ?? '15') || 15,
+      });
+      console.log(chalk.green(`已保存 SSH 主机档案 ${profileId}。`));
+    });
+  ssh
+    .command('test')
+    .description('测试 SSH 连接')
+    .argument('<id>', '主机档案 ID')
+    .action(async (id: string) => {
+      const client = await connect();
+      const result = await client.testSshProfile(id);
+      if (result.ok) {
+        console.log(chalk.green(`连接成功：${result.uname ?? ''} ${result.remoteHome ?? ''}`));
+      } else {
+        console.log(chalk.red(`连接失败：${result.error ?? '未知错误'}`));
+        process.exitCode = 1;
+      }
+    });
+  ssh
+    .command('remove')
+    .description('删除 SSH 主机档案')
+    .argument('<id>', '主机档案 ID')
+    .action(async (id: string) => {
+      const client = await connect();
+      await client.removeSshProfile(id);
+      console.log(chalk.green(`已删除 SSH 主机档案 ${id}。`));
+    });
+
+  const checkpoints = program.command('checkpoints').description('零侵入工作区快照库管理');
+  checkpoints
+    .command('status')
+    .description('查看快照库总体积、blob 数与各项目快照数')
+    .action(async () => {
+      const client = await connect();
+      const status = await client.checkpointStatus();
+      console.log(chalk.bold('影子快照库'));
+      console.log(`  根目录：${status.rootDir}`);
+      console.log(`  总体积：${(status.totalBytes / 1024 / 1024).toFixed(2)} MB`);
+      console.log(`  blob 数：${status.blobCount}`);
+      console.log(`  快照数：${status.checkpointCount}`);
+      for (const project of status.projects) {
+        console.log(
+          chalk.dim(
+            `  - ${project.workspacePath}  快照=${project.checkpointCount}  最近=${project.lastTouchedAt}${project.exists ? '' : '（目录已不存在）'}`,
+          ),
+        );
+      }
+    });
+  checkpoints
+    .command('prune')
+    .description('清理超额快照与孤儿 blob')
+    .action(async () => {
+      const client = await connect();
+      const status = await client.pruneCheckpoints();
+      console.log(
+        chalk.green(
+          `清理完成：剩余快照 ${status.checkpointCount} 个，占用 ${(status.totalBytes / 1024 / 1024).toFixed(2)} MB。`,
+        ),
+      );
+    });
+  checkpoints
+    .command('clear')
+    .description('清空快照库')
+    .action(async () => {
+      const client = await connect();
+      await client.clearCheckpoints();
+      console.log(chalk.green('快照库已清空。'));
+    });
 
   const model = program.command('model').description('模型提供商管理');
   model

@@ -42,6 +42,11 @@ export async function runInteractive(options: TuiOptions): Promise<void> {
 
   const printStatus = (view: SessionView): void => {
     const badges: string[] = [];
+    // V4：远程 SSH 会话在顶部状态栏醒目显示 [SSH ...] 徽标
+    if (view.environment?.kind === 'ssh') {
+      const profileId = view.environment.profileId;
+      badges.push(chalk.cyan(`[SSH ${profileId}:${view.workspacePath}]`));
+    }
     if (view.plan.phase !== 'off') badges.push(chalk.magenta(`plan:${view.plan.phase}`));
     if (view.goal.phase === 'active') {
       badges.push(chalk.yellow(`goal:${view.goal.roundsStarted}/${view.goal.maxRounds}`));

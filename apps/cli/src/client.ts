@@ -1,15 +1,19 @@
 import type {
   AttachmentRef,
+  CheckpointStoreStatus,
+  CheckpointSummary,
   CronTask,
   DraftDetail,
   MemoryDocument,
   MemoryVersion,
   ProviderView,
   SessionSearchHit,
+  SessionEnvironment,
   SessionSummary,
   SessionView,
   Settings,
   SkillSummary,
+  SshProfileView,
   FeishuChannelView,
   WebToolsConfigView,
 } from '@nexus/protocol';
@@ -53,8 +57,75 @@ export class NexusClient {
     return this.request('/api/sessions');
   }
 
-  createSession(body: { mode: 'chat' | 'build'; workspacePath?: string; title?: string }): Promise<SessionView> {
+  createSession(body: {
+    mode: 'chat' | 'build';
+    workspacePath?: string;
+    title?: string;
+    environment?: SessionEnvironment;
+  }): Promise<SessionView> {
     return this.request('/api/sessions', { method: 'POST', body: JSON.stringify(body) });
+  }
+
+  /* --------------------------- V4 检查点与 SSH --------------------------- */
+
+  listSshProfiles(): Promise<{ profiles: SshProfileView[] }> {
+    return this.request('/api/ssh/profiles');
+  }
+
+  saveSshProfile(id: string, body: Partial<SshProfileView> & { privateKey?: string }): Promise<SshProfileView> {
+    return this.request(`/api/ssh/profiles/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    });
+  }
+
+  removeSshProfile(id: string): Promise<{ ok: boolean }> {
+    return this.request(`/api/ssh/profiles/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+
+  testSshProfile(id: string): Promise<{ ok: boolean; uname?: string; remoteHome?: string; error?: string }> {
+    return this.request(`/api/ssh/profiles/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
+  listCheckpoints(sessionId: string): Promise<{ checkpoints: CheckpointSummary[] }> {
+    return this.request(`/api/sessions/${encodeURIComponent(sessionId)}/checkpoints`);
+  }
+
+  previewCheckpoint(sessionId: string, checkpointId: string): Promise<{
+    checkpoint: CheckpointSummary;
+    changes: { path: string; status: string; additions: number; deletions: number }[];
+    totalAdditions: number;
+    totalDeletions: number;
+  }> {
+    return this.request(
+      `/api/sessions/${encodeURIComponent(sessionId)}/checkpoints/${encodeURIComponent(checkpointId)}/diff`,
+    );
+  }
+
+  rollbackCheckpoint(
+    sessionId: string,
+    checkpointId: string,
+    paths?: string[],
+  ): Promise<{ ok: boolean; restoredPaths: string[]; deletedPaths: string[]; backupCheckpointId: string }> {
+    return this.request(
+      `/api/sessions/${encodeURIComponent(sessionId)}/checkpoints/${encodeURIComponent(checkpointId)}/rollback`,
+      { method: 'POST', body: JSON.stringify(paths && paths.length > 0 ? { paths } : {}) },
+    );
+  }
+
+  checkpointStatus(): Promise<CheckpointStoreStatus> {
+    return this.request('/api/checkpoints/status');
+  }
+
+  pruneCheckpoints(): Promise<CheckpointStoreStatus> {
+    return this.request('/api/checkpoints/prune', { method: 'POST', body: JSON.stringify({}) });
+  }
+
+  clearCheckpoints(): Promise<CheckpointStoreStatus> {
+    return this.request('/api/checkpoints/clear', { method: 'POST', body: JSON.stringify({}) });
   }
 
   getSession(id: string): Promise<SessionView> {
