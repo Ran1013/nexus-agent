@@ -53,6 +53,7 @@ export * from './plugins/builtin/distillPlugin.js';
 export * from './attachments/imageSniff.js';
 export * from './attachments/AttachmentStore.js';
 export * from './attachments/ZipReader.js';
+export * from './attachments/DocumentExtractor.js';
 export * from './network/PublicHttpClient.js';
 export * from './network/htmlToMarkdown.js';
 export * from './network/WebSearchService.js';

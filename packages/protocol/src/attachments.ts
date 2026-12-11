@@ -56,7 +56,9 @@ export function isDocumentMime(mime: string | undefined | null): mime is Documen
   return (DocumentMimeSchema.options as readonly string[]).includes(lower);
 }
 
-/** 扩展名 → 文档 MIME 的映射（仅用于区分纯文本子类型与 docx / xlsx）。 */
+/**
+ * 扩展名 → 文档 MIME 的映射（仅用于区分纯文本子类型与 docx / xlsx）。
+ */
 const EXTENSION_TO_DOCUMENT_MIME: Record<string, DocumentMime> = {
   '.pdf': 'application/pdf',
   '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -67,6 +69,21 @@ const EXTENSION_TO_DOCUMENT_MIME: Record<string, DocumentMime> = {
   '.txt': 'text/plain',
   '.json': 'application/json',
 };
+
+/**
+ * V6：按扩展名推断文档 MIME；无法识别时返回 null（由调用方按魔数兜底）。
+ *
+ * 注意：扩展名只用于**区分候选类型**，最终是否接受一律以魔数与内容结构为准。
+ */
+export function documentMimeFromExtension(filename?: string | null): DocumentMime | null {
+  const lowerName = (filename ?? '').trim().toLowerCase();
+  const dot = lowerName.lastIndexOf('.');
+  if (dot >= 0) {
+    const ext = lowerName.slice(dot);
+    return EXTENSION_TO_DOCUMENT_MIME[ext] ?? null;
+  }
+  return null;
+}
 
 /**
  * V6：推断文档 MIME。
@@ -83,14 +100,7 @@ export function inferDocumentMime(
   if (declaredMime && isDocumentMime(declaredMime)) {
     return declaredMime.trim().toLowerCase() as DocumentMime;
   }
-  const lowerName = (filename ?? '').trim().toLowerCase();
-  const dot = lowerName.lastIndexOf('.');
-  if (dot >= 0) {
-    const ext = lowerName.slice(dot);
-    const mapped = EXTENSION_TO_DOCUMENT_MIME[ext];
-    if (mapped) return mapped;
-  }
-  return 'text/plain';
+  return documentMimeFromExtension(filename) ?? 'text/plain';
 }
 
 /** 附件元数据引用（落盘于会话日志与消息视图）。 */

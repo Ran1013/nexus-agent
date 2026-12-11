@@ -141,8 +141,7 @@ export function buildPdf(
     offsets.push(pdf.length);
     const body = objects[i] as string;
     if (body.includes('/Length ') && body.includes('>>')) {
-      const id = 3 + pageCount + i;
-      pdf += `${id} 0 obj\n${body}\nstream\n`;
+      pdf += `${i + 1} 0 obj\n${body}\nstream\n`;
       pdf += streamData.toString('latin1');
       pdf += '\nendstream\nendobj\n';
     } else {
@@ -161,4 +160,132 @@ export function buildPdf(
 /** PDF 文本字面量转义。 */
 function escapePdfText(text: string): string {
   return text.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+}
+
+/* ------------------------------------------------------------------ */
+/* DOCX / XLSX 样本构造                                                 */
+/* ------------------------------------------------------------------ */
+
+export interface DocxSample {
+  /** 普通段落文本。 */
+  paragraphs?: string[];
+  /** 表格行（每行若干单元格）。 */
+  table?: string[][];
+}
+
+/** 构造最小 DOCX 包（`word/document.xml` + 内容类型声明）。 */
+export function buildDocx(sample: DocxSample = {}): Buffer {
+  const body: string[] = [];
+  for (const paragraph of sample.paragraphs ?? []) {
+    body.push(`<w:p><w:r><w:t xml:space="preserve">${escapeXml(paragraph)}</w:t></w:r></w:p>`);
+  }
+  if (sample.table && sample.table.length > 0) {
+    const rows = sample.table
+      .map(
+        (row) =>
+          `<w:tr>${row
+            .map((cell) => `<w:tc><w:p><w:r><w:t xml:space="preserve">${escapeXml(cell)}</w:t></w:r></w:p></w:tc>`)
+            .join('')}</w:tr>`,
+      )
+      .join('');
+    body.push(`<w:tbl>${rows}</w:tbl>`);
+  }
+  const documentXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' +
+    `<w:body>${body.join('')}</w:body></w:document>`;
+  return buildZip([
+    { name: '[Content_Types].xml', content: '<?xml version="1.0"?><Types/>' },
+    { name: 'word/document.xml', content: documentXml, deflate: true },
+  ]);
+}
+
+export interface XlsxSheetSample {
+  /** 工作表名。 */
+  name: string;
+  /** 每行的单元格值（字符串）。 */
+  rows: string[][];
+}
+
+/** 构造最小 XLSX 包（工作簿 + 共享字符串 + 工作表）。 */
+export function buildXlsx(sheets: XlsxSheetSample[]): Buffer {
+  const shared: string[] = [];
+  const sharedIndex = new Map<string, number>();
+  const intern = (value: string): number => {
+    const existing = sharedIndex.get(value);
+    if (existing !== undefined) return existing;
+    const index = shared.length;
+    shared.push(value);
+    sharedIndex.set(value, index);
+    return index;
+  };
+
+  const sheetXmls = sheets.map((sheet, sheetIndex) => {
+    const rows = sheet.rows
+      .map((row, rowIndex) => {
+        const cells = row
+          .map((value, colIndex) => {
+            const ref = `${columnName(colIndex)}${rowIndex + 1}`;
+            const numeric = /^-?\d+(\.\d+)?$/.test(value);
+            if (numeric) {
+              return `<c r="${ref}"><v>${value}</v></c>`;
+            }
+            return `<c r="${ref}" t="s"><v>${intern(value)}</v></c>`;
+          })
+          .join('');
+        return `<row r="${rowIndex + 1}">${cells}</row>`;
+      })
+      .join('');
+    return {
+      name: `xl/worksheets/sheet${sheetIndex + 1}.xml`,
+      content:
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
+        `<sheetData>${rows}</sheetData></worksheet>`,
+    };
+  });
+
+  const workbookXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets>' +
+    sheets
+      .map(
+        (sheet, index) =>
+          `<sheet name="${escapeXml(sheet.name)}" sheetId="${index + 1}" r:id="rId${index + 1}"/>`,
+      )
+      .join('') +
+    '</sheets></workbook>';
+
+  const sharedXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    `<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="${shared.length}">` +
+    shared.map((value) => `<si><t xml:space="preserve">${escapeXml(value)}</t></si>`).join('') +
+    '</sst>';
+
+  return buildZip([
+    { name: '[Content_Types].xml', content: '<?xml version="1.0"?><Types/>' },
+    { name: 'xl/workbook.xml', content: workbookXml, deflate: true },
+    { name: 'xl/sharedStrings.xml', content: sharedXml, deflate: true },
+    ...sheetXmls.map((sheet) => ({ name: sheet.name, content: sheet.content, deflate: true })),
+  ]);
+}
+
+/** 列序号 → 列名（0 → A，26 → AA）。 */
+function columnName(index: number): string {
+  let name = '';
+  let current = index;
+  do {
+    name = String.fromCharCode(65 + (current % 26)) + name;
+    current = Math.floor(current / 26) - 1;
+  } while (current >= 0);
+  return name;
+}
+
+/** XML 文本转义。 */
+function escapeXml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 }
