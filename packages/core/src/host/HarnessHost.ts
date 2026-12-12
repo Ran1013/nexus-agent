@@ -47,6 +47,16 @@ import { registerSessionCommands } from '../commands/sessionCommands.js';
 import { registerKnowledgeCommand } from '../commands/knowledgeCommands.js';
 import { kbListTool, kbSearchTool } from '../tools/builtin/knowledgeTools.js';
 import { KnowledgeStore } from '../knowledge/KnowledgeStore.js';
+import { FeishuDocService } from '../channels/feishu/FeishuDocService.js';
+import { createLazyFeishuDocApi } from '../channels/feishu/FeishuDocApi.js';
+import type { FeishuDocApi } from '../channels/feishu/FeishuDocApi.js';
+import { createFeishuDocApiFromConfig } from '../channels/feishu/feishuDocFactory.js';
+import { registerFeishuDocCommand } from '../commands/feishuCommands.js';
+import {
+  feishuDocListTool,
+  feishuDocReadTool,
+  feishuDocImportTool,
+} from '../tools/builtin/feishuDocTools.js';
 import { Session } from './Session.js';
 import { SlashCommandRegistry, type HostFacade, type SlashCommandContext } from '../commands/types.js';
 import { registerBasicCommands } from '../commands/basicCommands.js';
@@ -109,6 +119,11 @@ export interface HarnessHostOptions {
    * 留空时使用系统 OpenSSH 客户端。
    */
   sshTransportFactory?: (profile: SshProfile, keyPath: string | undefined) => SshTransport;
+  /**
+   * V8：飞书云文档访问工厂（测试与交付自检注入 Mock 实现，实现完全离线的验证）。
+   * 留空时按飞书通道凭据创建官方 SDK 客户端。
+   */
+  feishuDocApiFactory?: () => FeishuDocApi | undefined;
 }
 
 export interface SessionRuntime {
@@ -158,6 +173,8 @@ export class HarnessHost implements HostFacade {
   readonly attachmentStore: AttachmentStore;
   /** V7：纯 TS 离线本地知识库。 */
   readonly knowledgeStore: KnowledgeStore;
+  /** V8：飞书云文档互通服务（凭据惰性解析）。 */
+  readonly feishuDocs: FeishuDocService;
   /** V3：外部通道管理器（飞书等）。 */
   readonly channels: ChannelManager;
   /** V4：零侵入影子快照管理器。 */
@@ -178,6 +195,7 @@ export class HarnessHost implements HostFacade {
   private readonly envFactory: (workspaceRoot: string) => ExecutionEnvironment;
   private readonly sshTransportFactory?: (profile: SshProfile, keyPath: string | undefined) => SshTransport;
   private readonly providerFactory?: (provider: ProviderConfig) => LlmProvider;
+  private readonly feishuDocApiFactory?: () => FeishuDocApi | undefined;
   private readonly environmentKind: string;
   private skills: SkillCatalogEntry[] = [];
   private seatbeltAvailable = false;
@@ -192,6 +210,7 @@ export class HarnessHost implements HostFacade {
       options.workspaceRoot ?? path.join(this.stateRoot, 'workspace'),
     );
     this.providerFactory = options.providerFactory;
+    this.feishuDocApiFactory = options.feishuDocApiFactory;
     this.environmentKind = options.environmentKind ?? 'local';
     this.envFactory = options.env
       ? () => options.env as ExecutionEnvironment
@@ -261,7 +280,7 @@ export class HarnessHost implements HostFacade {
         await this.recordUsage(child, usage, 'subagent');
       },
     });
-    for (const tool of [...fileTools, bashTool, askUserTool, planSubmitTool, skillReadTool, spawnSubagentTool, goalManageTool, readAttachmentTool, kbListTool, kbSearchTool]) {
+    for (const tool of [...fileTools, bashTool, askUserTool, planSubmitTool, skillReadTool, spawnSubagentTool, goalManageTool, readAttachmentTool, kbListTool, kbSearchTool, feishuDocListTool, feishuDocReadTool, feishuDocImportTool]) {
       this.registry.register(tool);
     }
     registerBasicCommands(this.commands);
@@ -271,6 +290,7 @@ export class HarnessHost implements HostFacade {
     this.registerBudgetCommand();
     registerSessionCommands(this.commands);
     this.registerKnowledgeCommand();
+    this.registerFeishuDocCommand();
 
     this.goalDriver = new GoalDriver({
       runTurn: (sessionId, prompt) => this.runTurn(sessionId, prompt, 'goal'),
@@ -328,6 +348,19 @@ export class HarnessHost implements HostFacade {
     /* --------------------------- V7 离线知识库 --------------------------- */
 
     this.knowledgeStore = new KnowledgeStore({ rootDir: this.paths.knowledgeDir });
+
+    /* --------------------------- V8 飞书云文档 --------------------------- */
+
+    this.feishuDocs = new FeishuDocService({
+      // 凭据惰性解析：配置了就能用，没配置时给出明确中文提示
+      api: createLazyFeishuDocApi(
+        () =>
+          this.feishuDocApiFactory?.() ??
+          createFeishuDocApiFromConfig(this.config.readChannelsConfig()),
+      ),
+      attachmentStore: this.attachmentStore,
+      cacheDir: this.paths.feishuDocsDir,
+    });
 
     /* --------------------------- V4 快照与变更审查 --------------------------- */
 
@@ -590,6 +623,16 @@ export class HarnessHost implements HostFacade {
   /**
    * 注册内置 `/rollback` 斜杠命令（CLI / Web / 飞书三端共用）。
    */
+  /** V8：注册 `/feishu` 云文档命令。 */
+  private registerFeishuDocCommand(): void {
+    registerFeishuDocCommand(this.commands, {
+      list: () => this.feishuDocs.list(),
+      read: (token) => this.feishuDocs.read(token),
+      import: (token) => this.feishuDocs.importToken(token),
+      export: (attachmentId) => this.feishuDocs.exportAttachment(attachmentId),
+    });
+  }
+
   /** V7：注册 `/kb` 知识库命令。 */
   private registerKnowledgeCommand(): void {
     registerKnowledgeCommand(this.commands, {
@@ -1168,6 +1211,7 @@ export class HarnessHost implements HostFacade {
       seatbeltAvailable: this.seatbeltAvailable,
       attachmentStore: this.attachmentStore,
       knowledgeStore: this.knowledgeStore,
+      feishuDocs: this.feishuDocs,
       supportsVision: this.supportsVision(session),
       providerId: session.providerId ?? undefined,
       checkpoints: this.checkpoints,

@@ -90,5 +90,7 @@ export * from './knowledge/Tokenizer.js';
 export * from './knowledge/Chunker.js';
 export * from './knowledge/KnowledgeStore.js';
 export * from './tools/builtin/knowledgeTools.js';
+export * from './tools/builtin/feishuDocTools.js';
+export * from './commands/feishuCommands.js';
 export * from './commands/knowledgeCommands.js';
 export * from './commands/budgetCommands.js';
