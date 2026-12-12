@@ -52,6 +52,8 @@ export interface AgentLoopOptions {
   knowledgeStore?: import('../knowledge/KnowledgeStore.js').KnowledgeStore;
   /** V8：飞书云文档服务（供 feishu_doc_* 工具使用）。 */
   feishuDocs?: import('../channels/feishu/FeishuDocService.js').FeishuDocService;
+  /** V9：浏览器会话管理器（供 browser_* 工具使用）。 */
+  browser?: import('../browser/BrowserSessionManager.js').BrowserSessionManager;
   /** V3：当前会话模型是否支持视觉识图。 */
   supportsVision?: boolean;
   /** V3：当前会话模型 id（用于非视觉拦截提示）。 */
@@ -704,6 +706,7 @@ export class AgentLoop {
         attachmentStore: this.options.attachmentStore,
         knowledgeStore: this.options.knowledgeStore,
         feishuDocs: this.options.feishuDocs,
+        browser: this.options.browser,
         turnId,
         plan: this.options.plan,
         skills: this.options.skillLoader,

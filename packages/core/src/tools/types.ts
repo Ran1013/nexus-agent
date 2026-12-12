@@ -12,6 +12,7 @@ import type { CheckpointManager } from '../checkpoints/CheckpointManager.js';
 import type { AttachmentStore } from '../attachments/AttachmentStore.js';
 import type { KnowledgeStore } from '../knowledge/KnowledgeStore.js';
 import type { FeishuDocService } from '../channels/feishu/FeishuDocService.js';
+import type { BrowserSessionManager } from '../browser/BrowserSessionManager.js';
 
 export class ToolDeniedError extends Error {
   constructor(message: string) {
@@ -73,6 +74,8 @@ export interface ToolContext {
   knowledgeStore?: KnowledgeStore;
   /** V8：飞书云文档服务（供 `feishu_doc_*` 工具读取 / 导入云端文档）。 */
   feishuDocs?: FeishuDocService;
+  /** V9：浏览器会话管理器（供 `browser_*` 工具驱动 CDP）。 */
+  browser?: BrowserSessionManager;
   /** V4：当前轮次 id（同一轮最多产生一个检查点）。 */
   turnId?: string;
   onProgress?: (detail: string) => void;

@@ -100,6 +100,8 @@ import type { ChannelStatusSnapshot } from '../plugins/types.js';
 import type { NexusPlugin } from '../plugins/types.js';
 import { isSeatbeltAvailable } from '../sandbox/seatbelt.js';
 import { NotFoundError, ValidationError } from '../errors.js';
+import { BrowserSessionManager } from '../browser/BrowserSessionManager.js';
+import { browserTools } from '../tools/builtin/browserTools.js';
 
 export interface HarnessHostOptions {
   stateRoot?: string;
@@ -192,6 +194,8 @@ export class HarnessHost implements HostFacade {
   readonly usageLedger: UsageLedger;
   /** V5：分级预算熔断器（80% 预警 + 100% 熔断）。 */
   readonly budgetGuard: BudgetGuard;
+  /** V9：浏览器会话管理器（纯 TS CDP 驱动）。 */
+  readonly browser: BrowserSessionManager;
   /** V5：会话预算快照缓存（投影进会话视图）。 */
   private readonly usageSnapshots = new Map<string, SessionBudgetSnapshot>();
 
@@ -379,6 +383,17 @@ export class HarnessHost implements HostFacade {
       getSettings: () => this.config.readSettings(),
     });
     this.workspaceDiff = new WorkspaceDiffService({ checkpoints: this.checkpoints });
+
+    /* --------------------------- V9 浏览器自动化 --------------------------- */
+
+    this.browser = new BrowserSessionManager({
+      stateRoot: this.stateRoot,
+      profileDir: this.paths.browserProfileDir,
+      getConfig: () => this.config.readBrowserConfig(),
+    });
+    for (const tool of browserTools({ browser: this.browser })) {
+      this.registry.register(tool);
+    }
   }
 
   static async create(options: HarnessHostOptions = {}): Promise<HarnessHost> {
@@ -1234,6 +1249,7 @@ export class HarnessHost implements HostFacade {
       attachmentStore: this.attachmentStore,
       knowledgeStore: this.knowledgeStore,
       feishuDocs: this.feishuDocs,
+      browser: this.browser,
       supportsVision: this.supportsVision(session),
       providerId: session.providerId ?? undefined,
       checkpoints: this.checkpoints,
@@ -1314,6 +1330,15 @@ export class HarnessHost implements HostFacade {
    * 停止会话：中止当前轮次、取消所有挂起的审批 / 提问 / 方案审阅，
    * 并暂停正在自动续跑的 Goal（否则 runTurn 的 finally 会立刻拉起下一轮）。
    */
+  /**
+   * V9：释放宿主占用的全部外部资源。
+   *
+   * 守护进程退出时调用：关闭浏览器实例与后台子任务，绝不残留孤儿进程。
+   */
+  async dispose(): Promise<void> {
+    await this.browser.dispose();
+  }
+
   async stopSession(sessionId: string): Promise<boolean> {
     const runtime = this.runtimes.get(sessionId);
     if (!runtime) return false;
