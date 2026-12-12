@@ -37,11 +37,23 @@ import type {
   BrowserStatusResponse,
   SubagentRecord,
   SubagentEventsResponse,
+  CronRunPage,
+  CronDeliveryConfig,
+  WebhookListResponse,
+  WebhookSecretResponse,
+  WebhookView,
+  ContextBudgetSnapshot,
+  ContextCompactResult,
+  MemoryConflict,
 } from '@nexus/protocol';
 
 export interface MemoryOverview {
   layers: { user: MemoryDocument; global: MemoryDocument; project: MemoryDocument };
   knownProjects: { projectHash: string; workspaceRoot: string; updatedAt: string | null }[];
+  /** V10：三层记忆中的全部 `#标签`。 */
+  tags: string[];
+  /** V10：当前生效的标签筛选（未筛选时为空串）。 */
+  tag?: string;
 }
 
 /** V6：文档附件提取文本视图（与 `GET /api/attachments/:id/text` 对齐）。 */
@@ -187,6 +199,12 @@ export interface CronCreateBody {
   sessionId?: string | null;
   permissionPreset?: PermissionPreset;
   enabled?: boolean;
+  /** V10：失败后的最大重试次数（0~3）。 */
+  maxRetries?: number;
+  /** V10：两次重试之间的等待毫秒数。 */
+  retryDelayMs?: number;
+  /** V10：执行完成后的推送配置。 */
+  delivery?: Partial<CronDeliveryConfig>;
 }
 
 export const api = {
@@ -315,16 +333,65 @@ export const api = {
   runCron: (id: string) =>
     request<void>(`/api/cron/${encodeURIComponent(id)}/run`, { method: 'POST' }),
 
+  /* --------------------------- V10 自动化与可观测 --------------------------- */
+
+  /** V10：读取某个定时任务的历史运行记录。 */
+  listCronRuns: (id: string, limit = 50) =>
+    request<CronRunPage>(`/api/cron/${encodeURIComponent(id)}/runs?limit=${limit}`),
+
+  /** V10：列出入站 Webhook（仅脱敏视图）。 */
+  listWebhooks: () => request<WebhookListResponse>('/api/webhooks'),
+
+  /** V10：新建入站 Webhook（本次响应会回显一次明文密钥）。 */
+  createWebhook: (body: {
+    name: string;
+    promptTemplate: string;
+    secret?: string;
+    enabled?: boolean;
+    rateLimitPerMin?: number;
+    delivery?: Partial<CronDeliveryConfig>;
+  }) =>
+    request<WebhookSecretResponse>('/api/webhooks', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  /** V10：更新入站 Webhook。 */
+  updateWebhook: (id: string, body: Partial<WebhookView>) =>
+    request<{ hook: WebhookView; secret?: string }>(`/api/webhooks/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+
+  /** V10：删除入站 Webhook。 */
+  deleteWebhook: (id: string) =>
+    request<void>(`/api/webhooks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  /** V10：读取会话上下文水位。 */
+  getSessionContext: (sessionId: string) =>
+    request<{ sessionId: string; snapshot: ContextBudgetSnapshot }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/context`,
+    ),
+
+  /** V10：手动压缩会话上下文。 */
+  compactSession: (sessionId: string) =>
+    request<ContextCompactResult>(`/api/sessions/${encodeURIComponent(sessionId)}/compact`, {
+      method: 'POST',
+    }),
+
   getSettings: () => request<Settings>('/api/settings'),
   updateSettings: (body: Partial<Settings>) =>
     request<Settings>('/api/settings', { method: 'PUT', body: JSON.stringify(body) }),
 
   /* --------------------------- V2 记忆与草稿 --------------------------- */
 
-  listMemory: (workspacePath?: string) =>
-    request<MemoryOverview>(
-      `/api/memory${workspacePath ? `?workspacePath=${encodeURIComponent(workspacePath)}` : ''}`,
-    ),
+  listMemory: (workspacePath?: string, tag?: string) => {
+    const params = new URLSearchParams();
+    if (workspacePath) params.set('workspacePath', workspacePath);
+    if (tag) params.set('tag', tag);
+    const query = params.toString();
+    return request<MemoryOverview>(`/api/memory${query ? `?${query}` : ''}`);
+  },
   saveMemory: (body: { scope: MemoryScope; content: string; workspacePath?: string }) =>
     request<{ ok: boolean }>('/api/memory', { method: 'PUT', body: JSON.stringify(body) }),
   listMemoryVersions: (scope: MemoryScope, workspacePath?: string) => {

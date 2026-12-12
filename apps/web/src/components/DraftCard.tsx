@@ -53,6 +53,45 @@ export function DraftCard({ draft }: { draft: DraftDetail }) {
 
       {draft.reason ? <div className="text-xs muted">提炼理由：{draft.reason}</div> : null}
 
+      {/* V10：记忆冲突 / 重复告警条（逐条对比「已有记忆」与「新提议」） */}
+      {draft.conflicts && draft.conflicts.length > 0 ? (
+        <div
+          className="flex flex-col gap-1.5 rounded-lg border px-2 py-2"
+          style={{
+            borderColor: draft.conflicts.some((c) => c.kind === 'contradiction')
+              ? 'var(--app-danger)'
+              : 'var(--app-warn)',
+          }}
+          role="alert"
+        >
+          <div
+            className="text-[11px] font-medium"
+            style={{
+              color: draft.conflicts.some((c) => c.kind === 'contradiction')
+                ? 'var(--app-danger)'
+                : 'var(--app-warn)',
+            }}
+          >
+            {draft.conflicts.some((c) => c.kind === 'contradiction')
+              ? `⚠ 与既有记忆存在 ${draft.conflicts.length} 处冲突，采纳前请确认`
+              : `⚠ 与既有记忆高度重复（${draft.conflicts.length} 处），采纳前请确认`}
+          </div>
+          {draft.conflicts.map((conflict, index) => (
+            <div key={`${conflict.kind}-${index}`} className="flex flex-col gap-0.5 text-[11px]">
+              <div style={{ color: 'var(--app-warn)' }}>
+                {conflict.kind === 'contradiction' ? '矛盾' : '重复'}：{conflict.reason}
+              </div>
+              <div className="muted">
+                已有记忆：<span style={{ color: 'var(--app-muted)' }}>{conflict.existingLine}</span>
+              </div>
+              <div className="muted">
+                新提议：<span style={{ color: 'var(--app-accent)' }}>{conflict.proposedLine}</span>
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
       {draft.targetPath ? (
         <div className="truncate font-mono text-[11px] muted">落盘位置：{draft.targetPath}</div>
       ) : null}

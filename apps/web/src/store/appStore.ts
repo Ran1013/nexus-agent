@@ -153,6 +153,10 @@ export interface AppState {
   knownProjects: { projectHash: string; workspaceRoot: string; updatedAt: string | null }[];
   memoryVersions: MemoryVersion[];
   memoryWorkspace: string;
+  /** V10：三层记忆中的全部 `#标签`（标签筛选芯片栏）。 */
+  memoryTags: string[];
+  /** V10：当前生效的标签筛选（空串 = 不筛选）。 */
+  memoryTag: string;
   drafts: DraftDetail[];
   searchHits: SessionSearchHit[];
 
@@ -235,6 +239,8 @@ export interface AppState {
   loadMemoryVersions: (scope: MemoryScope) => Promise<void>;
   rollbackMemory: (scope: MemoryScope, versionId: string) => Promise<void>;
   setMemoryWorkspace: (workspacePath: string) => void;
+  /** V10：按 `#标签` 筛选记忆（空串表示取消筛选）。 */
+  setMemoryTag: (tag: string) => Promise<void>;
   loadDrafts: (status?: 'pending' | 'all') => Promise<void>;
   acceptDraft: (
     id: string,
@@ -459,6 +465,8 @@ export const useAppStore = create<AppState>((set, get) => {
     knownProjects: [],
     memoryVersions: [],
     memoryWorkspace: '',
+    memoryTags: [],
+    memoryTag: '',
     drafts: [],
     searchHits: [],
 
@@ -1054,14 +1062,26 @@ export const useAppStore = create<AppState>((set, get) => {
 
     async loadMemory(workspacePath) {
       try {
-        const overview = await api.listMemory(workspacePath);
+        const overview = await api.listMemory(workspacePath, get().memoryTag || undefined);
         set({
           memoryLayers: overview.layers,
           knownProjects: overview.knownProjects ?? [],
+          memoryTags: overview.tags ?? [],
         });
       } catch (err) {
         report(err);
       }
+    },
+
+    /**
+     * V10：按标签筛选记忆。
+     *
+     * 切换标签后立即重新拉取三层记忆（服务端按标签过滤行），
+     * 并同步刷新标签列表（筛选后可见的标签集合可能变化）。
+     */
+    async setMemoryTag(tag) {
+      set({ memoryTag: tag });
+      await get().loadMemory(get().memoryWorkspace || undefined);
     },
 
     async saveMemoryLayer(scope, content) {

@@ -4,6 +4,7 @@ import type { CronTask, PermissionPreset } from '@nexus/protocol';
 import { useAppStore, type CronFormState } from '../store/appStore';
 import { formatDateTime } from '../lib/utils';
 import { Button, EmptyState, Field, Panel, Toggle } from '../components/ui';
+import { CronWorkbenchPanel } from '../components/CronWorkbenchPanel';
 
 const PRESETS: Array<{ value: PermissionPreset; label: string }> = [
   { value: 'read-only', label: '只读' },
@@ -238,6 +239,9 @@ export function CronView() {
             </div>
           )}
         </Panel>
+
+        {/* V10：巡检工作台（重试 / 推送 / 运行历史 / 入站 Webhook） */}
+        <CronWorkbenchPanel />
       </div>
     </div>
   );

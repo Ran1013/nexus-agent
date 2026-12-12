@@ -33,6 +33,9 @@ export function MemoryView() {
   const rollbackMemory = useAppStore((s) => s.rollbackMemory);
   const setMemoryWorkspace = useAppStore((s) => s.setMemoryWorkspace);
   const loadDrafts = useAppStore((s) => s.loadDrafts);
+  const memoryTags = useAppStore((s) => s.memoryTags);
+  const memoryTag = useAppStore((s) => s.memoryTag);
+  const setMemoryTag = useAppStore((s) => s.setMemoryTag);
 
   const [tab, setTab] = useState<Tab>('user');
   const [editor, setEditor] = useState('');
@@ -77,6 +80,29 @@ export function MemoryView() {
           ))}
         </div>
 
+        {tab !== 'drafts' && memoryTags.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] muted">标签筛选：</span>
+            <Button
+              variant={memoryTag === '' ? 'primary' : 'default'}
+              className="px-2 py-1 text-[11px]"
+              onClick={() => void setMemoryTag('')}
+            >
+              全部
+            </Button>
+            {memoryTags.map((tag) => (
+              <Button
+                key={tag}
+                variant={memoryTag === tag ? 'primary' : 'default'}
+                className="px-2 py-1 text-[11px]"
+                onClick={() => void setMemoryTag(tag)}
+              >
+                #{tag}
+              </Button>
+            ))}
+          </div>
+        ) : null}
+
         {tab === 'drafts' ? (
           <Panel title="草稿箱" actions={<Badge tone="default">{drafts.length} 条</Badge>}>
             {drafts.length === 0 ? (
@@ -103,7 +129,7 @@ export function MemoryView() {
                 </span>
                 <Button
                   variant="primary"
-                  disabled={saving}
+                  disabled={saving || Boolean(memoryTag)}
                   onClick={async () => {
                     setSaving(true);
                     await saveMemoryLayer(tab, editor);
@@ -161,9 +187,16 @@ export function MemoryView() {
                 </Field>
               ) : null}
 
+              {memoryTag ? (
+                <div className="text-[11px]" style={{ color: 'var(--app-warn)' }}>
+                  当前按标签 #{memoryTag} 过滤显示（只读视图）。点击上方「全部」退出筛选后再编辑保存。
+                </div>
+              ) : null}
+
               <textarea
                 className="input h-72 w-full font-mono text-[12px]"
                 value={editor}
+                readOnly={Boolean(memoryTag)}
                 onChange={(event) => setEditor(event.target.value)}
                 placeholder="这一层记忆还没有内容。写下用户偏好、跨项目通用事实或项目约定吧。"
               />
