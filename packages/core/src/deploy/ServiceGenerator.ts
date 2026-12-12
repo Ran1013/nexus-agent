@@ -176,7 +176,11 @@ export function renderSystemdUnit(spec: DaemonServiceSpec): string {
 
   const envLine =
     Object.entries(env)
-      .map(([k, v]) => `${k}=${escapeSystemdValue(v)}`)
+      .map(([k, v]) => {
+        const escaped = escapeSystemdValue(v);
+        const pair = `${k}=${escaped}`;
+        return /[\s"\\']/.test(pair) ? `"${pair.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"` : pair;
+      })
       .join(' ');
 
   const lines = [
