@@ -33,6 +33,9 @@ import type {
   WebhookSecretResponse,
   ContextSnapshotResponse,
   ContextCompactResult,
+  SkillDetail,
+  SkillTemplate,
+  PluginSummary,
 } from '@nexus/protocol';
 
 export interface MemoryOverview {
@@ -353,8 +356,63 @@ export class NexusClient {
     return this.request('/api/mcp/reload', { method: 'POST' });
   }
 
+  /* --------------------------- V11 技能与插件 --------------------------- */
+
+  /** 列出全部技能（含来源与启停状态）。 */
   listSkills(): Promise<SkillSummary[]> {
     return this.request('/api/skills');
+  }
+
+  /** 读取单个技能详情。 */
+  getSkill(name: string): Promise<{ skill: SkillDetail; markdown: string; resources: string[] }> {
+    return this.request(`/api/skills/${encodeURIComponent(name)}`);
+  }
+
+  /** 列出内置技能模板。 */
+  listSkillTemplates(): Promise<{ templates: SkillTemplate[] }> {
+    return this.request('/api/skills/templates');
+  }
+
+  /** 一键安装内置模板。 */
+  installSkillTemplate(name: string): Promise<{ ok: boolean; skill: SkillDetail }> {
+    return this.request(`/api/skills/templates/${encodeURIComponent(name)}/install`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
+  /** 新建 / 更新技能。 */
+  saveSkill(name: string, markdown: string): Promise<{ ok: boolean; skill: SkillDetail }> {
+    return this.request(`/api/skills/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ markdown }),
+    });
+  }
+
+  /** 技能启停。 */
+  toggleSkill(name: string, enabled: boolean): Promise<{ ok: boolean }> {
+    return this.request(`/api/skills/${encodeURIComponent(name)}/toggle`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    });
+  }
+
+  /** 删除技能。 */
+  deleteSkill(name: string): Promise<{ ok: boolean }> {
+    return this.request(`/api/skills/${encodeURIComponent(name)}`, { method: 'DELETE' });
+  }
+
+  /** 导入技能 Markdown。 */
+  importSkill(markdown: string): Promise<{ ok: boolean; skill: SkillDetail }> {
+    return this.request('/api/skills/import', {
+      method: 'POST',
+      body: JSON.stringify({ markdown }),
+    });
+  }
+
+  /** 插件挂载摘要。 */
+  listPlugins(): Promise<{ plugins: PluginSummary[] }> {
+    return this.request('/api/plugins');
   }
 
   listCron(): Promise<{ tasks: CronTask[] }> {

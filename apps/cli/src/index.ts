@@ -4,7 +4,13 @@ import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
 import chalk from 'chalk';
 import { select, text, confirm } from '@clack/prompts';
-import { resolveStateRoot } from '@nexus/core';
+import {
+  resolveStateRoot,
+  installService,
+  uninstallService,
+  getServiceStatus,
+} from '@nexus/core';
+import type { DaemonServicePlatform, DaemonServiceSpec } from '@nexus/protocol';
 import { NexusClient } from './client.js';
 import { ensureDaemon, stopDaemon, readConnection, defaultStateRoot } from './daemonClient.js';
 import { runInteractive } from './tui.js';
@@ -43,6 +49,45 @@ function printProviders(
     );
     for (const model of provider.models) console.log(chalk.dim(`  - ${model.id}`));
   }
+}
+
+/** 推断守护进程服务目标平台（默认按当前系统）。 */
+export function resolveDaemonPlatform(option?: string): DaemonServicePlatform {
+  if (option === 'darwin' || option === 'linux') return option;
+  return process.platform === 'darwin' ? 'darwin' : 'linux';
+}
+
+/** commander 的 option 解析器：校验平台取值。 */
+function inferPlatformOption(): (value: string) => DaemonServicePlatform {
+  return (value: string) => {
+    if (value !== 'darwin' && value !== 'linux') {
+      throw new Error(`--platform 只支持 darwin | linux，收到：${value}`);
+    }
+    return value;
+  };
+}
+
+/**
+ * 构造守护进程服务描述。
+ *
+ * 可执行文件取当前 CLI 自身，参数为 `daemon-entry`（内核的独立进程入口）。
+ */
+export function buildDaemonServiceSpec(
+  platform: DaemonServicePlatform,
+  name: string,
+): DaemonServiceSpec {
+  const entry = path.resolve(here, 'daemon-entry.js');
+  const stateRoot = resolveStateRoot();
+  return {
+    name,
+    executable: process.execPath,
+    args: [entry],
+    workingDirectory: path.dirname(entry),
+    env: { NEXUS_HOME: stateRoot },
+    logDirectory: path.join(stateRoot, 'logs'),
+    stateRoot,
+    port: 4318,
+  };
 }
 
 async function main(): Promise<void> {
@@ -246,6 +291,77 @@ async function main(): Promise<void> {
         return;
       }
       console.log(chalk.green(`守护进程运行中：http://127.0.0.1:${connection.port}（pid=${connection.pid}）`));
+    });
+
+  daemon
+    .command('install')
+    .description('生成并安装系统守护进程服务文件（launchd / systemd）')
+    .option('--platform <platform>', 'darwin | linux（默认按当前系统推断）', inferPlatformOption())
+    .option('--dry-run', '只预览将要写入的内容，不落盘')
+    .option('--target-dir <dir>', '自定义服务文件安装目录（便于隔离测试）')
+    .option('--name <name>', '服务名（默认 nexus）', 'nexus')
+    .action(async (options: { platform?: string; dryRun?: boolean; targetDir?: string; name: string }) => {
+      const platform = resolveDaemonPlatform(options.platform);
+      const spec = buildDaemonServiceSpec(platform, options.name);
+      const status = await installService(spec, {
+        platform,
+        dryRun: options.dryRun === true,
+        targetDir: options.targetDir,
+      });
+      if (options.dryRun) {
+        console.log(chalk.yellow(`[dry-run] 不会写入任何文件，目标路径：${status.filePath}`));
+      } else {
+        console.log(chalk.green(`已生成服务文件：${status.filePath}`));
+      }
+      console.log(status.content);
+      console.log(
+        chalk.dim(
+          '提示：本命令只生成服务文件，不会自动加载服务；' +
+            '请自行执行 launchctl load / systemctl --user daemon-reload。',
+        ),
+      );
+    });
+  daemon
+    .command('uninstall')
+    .description('删除系统守护进程服务文件')
+    .option('--platform <platform>', 'darwin | linux（默认按当前系统推断）', inferPlatformOption())
+    .option('--dry-run', '只预览，不落盘')
+    .option('--target-dir <dir>', '自定义服务文件安装目录')
+    .option('--name <name>', '服务名（默认 nexus）', 'nexus')
+    .action(async (options: { platform?: string; dryRun?: boolean; targetDir?: string; name: string }) => {
+      const platform = resolveDaemonPlatform(options.platform);
+      const spec = buildDaemonServiceSpec(platform, options.name);
+      const status = await uninstallService(spec, {
+        platform,
+        dryRun: options.dryRun === true,
+        targetDir: options.targetDir,
+      });
+      console.log(
+        options.dryRun
+          ? chalk.yellow(`[dry-run] 不会删除任何文件，目标路径：${status.filePath}`)
+          : chalk.green(`已删除服务文件：${status.filePath}`),
+      );
+    });
+  daemon
+    .command('service-status')
+    .description('查看系统守护进程服务文件是否已安装')
+    .option('--platform <platform>', 'darwin | linux（默认按当前系统推断）', inferPlatformOption())
+    .option('--target-dir <dir>', '自定义服务文件安装目录')
+    .option('--name <name>', '服务名（默认 nexus）', 'nexus')
+    .action(async (options: { platform?: string; targetDir?: string; name: string }) => {
+      const platform = resolveDaemonPlatform(options.platform);
+      const spec = buildDaemonServiceSpec(platform, options.name);
+      const status = await getServiceStatus(spec, {
+        platform,
+        targetDir: options.targetDir,
+      });
+      console.log(`平台：${status.platform}`);
+      console.log(`路径：${status.filePath}`);
+      console.log(
+        status.installed
+          ? chalk.green('状态：已安装')
+          : chalk.yellow('状态：未安装'),
+      );
     });
 
   const channel = program.command('channel').description('外部通道（飞书机器人）管理');
@@ -1003,6 +1119,93 @@ async function main(): Promise<void> {
       }
       for (const s of skills) {
         console.log(chalk.bold(s.name) + chalk.dim(`  [${s.source}] ${s.description}`));
+      }
+    });
+
+  /* --------------------------- V11 技能与插件工作台 --------------------------- */
+
+  const skills = program.command('skills').description('技能插件工作台');
+  skills
+    .command('list')
+    .description('列出全部技能（含来源与启停状态）')
+    .action(async () => {
+      const client = await connect();
+      const list = await client.listSkills();
+      if (list.length === 0) {
+        console.log(chalk.yellow('尚未发现任何技能。'));
+        return;
+      }
+      for (const s of list) {
+        const state = s.enabled === false ? chalk.red(' [已停用]') : chalk.green(' [启用]');
+        console.log(chalk.bold(s.name) + state + chalk.dim(`  [${s.source}] ${s.description}`));
+      }
+    });
+  skills
+    .command('show')
+    .description('查看单个技能的完整 SKILL.md 正文')
+    .argument('<name>', '技能名')
+    .action(async (name: string) => {
+      const client = await connect();
+      const detail = await client.getSkill(name);
+      console.log(chalk.dim(`来源：${detail.skill.source}  路径：${detail.skill.path}`));
+      console.log(detail.markdown);
+    });
+  skills
+    .command('enable')
+    .description('启用技能（重新注入系统提示词）')
+    .argument('<name>', '技能名')
+    .action(async (name: string) => {
+      const client = await connect();
+      await client.toggleSkill(name, true);
+      console.log(chalk.green(`已启用技能 ${name}。`));
+    });
+  skills
+    .command('disable')
+    .description('停用技能（不再注入系统提示词）')
+    .argument('<name>', '技能名')
+    .action(async (name: string) => {
+      const client = await connect();
+      await client.toggleSkill(name, false);
+      console.log(chalk.green(`已停用技能 ${name}。`));
+    });
+  skills
+    .command('install-template')
+    .description('从内置模板库一键安装技能')
+    .argument('<templateName>', '模板名（如 code-review）')
+    .action(async (templateName: string) => {
+      const client = await connect();
+      const result = await client.installSkillTemplate(templateName);
+      console.log(chalk.green(`已安装技能 ${result.skill.name}（${result.skill.path}）。`));
+    });
+  skills
+    .command('delete')
+    .description('删除技能（删除前自动备份旧版本）')
+    .argument('<name>', '技能名')
+    .action(async (name: string) => {
+      const client = await connect();
+      await client.deleteSkill(name);
+      console.log(chalk.green(`已删除技能 ${name}。`));
+    });
+
+  const plugins = program.command('plugins').description('插件挂载状态');
+  plugins
+    .command('list')
+    .description('列出已注册插件及其挂载的工具 / 命令 / 通道 / 钩子计数')
+    .action(async () => {
+      const client = await connect();
+      const { plugins: list } = await client.listPlugins();
+      if (list.length === 0) {
+        console.log(chalk.yellow('尚未注册任何插件。'));
+        return;
+      }
+      for (const p of list) {
+        console.log(chalk.bold(`${p.id}`) + chalk.dim(`  v${p.version}`));
+        console.log(
+          chalk.dim(
+            `  工具=${p.counts.tools} 命令=${p.counts.commands} 通道=${p.counts.channels} ` +
+              `环境=${p.counts.environments} 步骤前钩子=${p.counts.beforeStepHooks} 轮次后钩子=${p.counts.afterTurnHooks}`,
+          ),
+        );
       }
     });
 

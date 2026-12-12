@@ -19,6 +19,9 @@ import {
   QuestionAnswerRequestSchema,
   RollbackRequestSchema,
   SettingsSchema,
+  SkillImportRequestSchema,
+  SkillToggleRequestSchema,
+  SkillUpsertRequestSchema,
   ExtendBudgetRequestSchema,
   UsageSummaryResponseSchema,
   SessionBudgetSnapshotSchema,
@@ -592,19 +595,139 @@ export function createApp(options: AppOptions): Hono {
   });
 
   /* --------------------------- 技能与设置 --------------------------- */
-  app.get('/api/skills', async (c) => {
+
+  /**
+   * V11：技能工作台。
+   *
+   * 路由顺序铁律：`/api/skills/templates`、`/api/skills/import` 这类静态段
+   * 必须注册在 `/api/skills/:name` **之前**，否则会被动态路由吞掉。
+   */
+
+  /** 解析当前用于扫描项目技能的工作区（取最近一个会话的工作目录）。 */
+  const currentWorkspace = (): string | undefined => {
     const sessions = host.listSessions();
-    const workspace = sessions[0]?.workspacePath;
+    return sessions[0]?.workspacePath;
+  };
+
+  app.get('/api/skills', async (c) => {
+    const workspace = currentWorkspace();
     const skills = await host.refreshSkills(workspace);
+    const disabled = await host.skillManager.disabledSkills();
     return c.json(
       skills.map((s) => ({
         name: s.name,
         description: s.description,
         source: s.source,
         path: s.path,
+        enabled: !disabled.has(s.name),
       })),
     );
   });
+
+  /** 列出内置技能模板库。 */
+  app.get('/api/skills/templates', async (c) => {
+    const templates = await host.skillManager.listTemplates();
+    return c.json({ templates });
+  });
+
+  /** 一键安装内置模板。 */
+  app.post('/api/skills/templates/:templateName/install', async (c) => {
+    const templateName = c.req.param('templateName');
+    const scope = (c.req.query('scope') === 'project' ? 'project' : 'user') as
+      | 'user'
+      | 'project';
+    const workspace = c.req.query('workspacePath') ?? currentWorkspace();
+    const skill = await host.skillManager.installTemplate(templateName, scope, workspace);
+    await host.refreshSkills(workspace);
+    return c.json({ ok: true, skill }, 201);
+  });
+
+  /** 导入技能 Markdown（完整安全校验）。 */
+  app.post('/api/skills/import', async (c) => {
+    const body = SkillImportRequestSchema.parse(await c.req.json().catch(() => ({})));
+    const workspace = body.workspaceRoot ?? currentWorkspace();
+    const skill = await host.skillManager.importMarkdown(body.markdown, body.scope, workspace);
+    await host.refreshSkills(workspace);
+    return c.json({ ok: true, skill }, 201);
+  });
+
+  /** 读取单个技能的完整 SKILL.md 与元数据。 */
+  app.get('/api/skills/:name', async (c) => {
+    const name = c.req.param('name');
+    const workspace = currentWorkspace();
+    const found = await host.skillManager.readBody(name, workspace);
+    if (!found) return c.json({ error: '技能不存在' }, 404);
+    return c.json({
+      skill: found.detail,
+      markdown: found.content,
+      resources: found.resources,
+    });
+  });
+
+  /** 新建 / 更新技能。 */
+  app.put('/api/skills/:name', async (c) => {
+    const name = c.req.param('name');
+    const body = SkillUpsertRequestSchema.omit({ name: true }).parse(
+      await c.req.json().catch(() => ({})),
+    );
+    const workspace = body.workspaceRoot ?? currentWorkspace();
+    const skill = await host.skillManager.save({
+      name,
+      markdown: body.markdown,
+      scope: body.scope,
+      workspaceRoot: workspace,
+    });
+    await host.refreshSkills(workspace);
+    return c.json({ ok: true, skill });
+  });
+
+  /** 技能启停。 */
+  app.patch('/api/skills/:name/toggle', async (c) => {
+    const name = c.req.param('name');
+    const body = SkillToggleRequestSchema.parse(await c.req.json().catch(() => ({})));
+    await host.skillManager.setEnabled(name, body.enabled);
+    await host.refreshSkills(currentWorkspace());
+    return c.json({ ok: true, name, enabled: body.enabled });
+  });
+
+  /** 删除技能。 */
+  app.delete('/api/skills/:name', async (c) => {
+    const name = c.req.param('name');
+    const scope = (c.req.query('scope') === 'project' ? 'project' : 'user') as
+      | 'user'
+      | 'project';
+    const workspace = currentWorkspace();
+    const ok = await host.skillManager.remove(name, scope, workspace);
+    if (!ok) return c.json({ error: '技能不存在' }, 404);
+    await host.refreshSkills(workspace);
+    return c.json({ ok: true });
+  });
+
+  /**
+   * 导出技能为 `.md` 文件。
+   *
+   * 安全红线：必须带 `Content-Disposition: attachment`（禁止浏览器内联渲染）
+   * 与 `X-Content-Type-Options: nosniff`（禁止 MIME 嗅探）。
+   */
+  app.get('/api/skills/:name/export', async (c) => {
+    const name = c.req.param('name');
+    const workspace = currentWorkspace();
+    const found = await host.skillManager.readBody(name, workspace);
+    if (!found) return c.json({ error: '技能不存在' }, 404);
+    const filename = `${name}.md`;
+    return new Response(found.content, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/markdown; charset=utf-8',
+        'Content-Disposition': contentDispositionAttachment(filename),
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-store',
+      },
+    });
+  });
+
+  /** 插件挂载摘要（只读）。 */
+  app.get('/api/plugins', (c) => c.json({ plugins: host.listPluginSummaries() }));
 
   app.get('/api/settings', (c) => c.json(host.config.readSettings()));
 
