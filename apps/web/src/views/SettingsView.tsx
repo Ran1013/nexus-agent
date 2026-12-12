@@ -9,6 +9,7 @@ import { SshProfilesPanel } from '../components/SshProfilesPanel';
 import { CheckpointSettingsCard } from '../components/CheckpointSettingsCard';
 import { ModelRoutingPanel } from '../components/ModelRoutingPanel';
 import { UsageDashboardPanel } from '../components/UsageDashboardPanel';
+import { BrowserSettingsPanel } from '../components/BrowserSettingsPanel';
 
 const PRESETS: Array<{ value: PermissionPreset; label: string }> = [
   { value: 'read-only', label: '只读' },
@@ -232,6 +233,8 @@ export function SettingsView() {
         <CheckpointSettingsCard />
 
         <WebToolsPanel />
+
+        <BrowserSettingsPanel />
 
         <FeishuChannelPanel />
 

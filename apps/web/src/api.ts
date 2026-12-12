@@ -32,6 +32,11 @@ import type {
   KnowledgeSyncResult,
   FeishuDocListResponse,
   FeishuDocContent,
+  BrowserConfig,
+  BrowserStatus,
+  BrowserStatusResponse,
+  SubagentRecord,
+  SubagentEventsResponse,
 } from '@nexus/protocol';
 
 export interface MemoryOverview {
@@ -186,6 +191,52 @@ export interface CronCreateBody {
 
 export const api = {
   health: () => request<HealthResponse>('/api/health'),
+
+
+  /* --------------------------- V9 浏览器与子任务 --------------------------- */
+
+  /** V9：读取浏览器配置与运行态。 */
+  getBrowserConfig: () => request<BrowserStatusResponse>('/api/browser/config'),
+  /** V9：更新浏览器配置。 */
+  saveBrowserConfig: (body: Partial<BrowserConfig>) =>
+    request<BrowserStatusResponse>('/api/browser/config', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  /** V9：探测浏览器可用性。 */
+  probeBrowser: () =>
+    request<{ ok: boolean; detail: string }>('/api/browser/probe', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  /** V9：停止浏览器会话。 */
+  stopBrowser: () =>
+    request<{ ok: boolean; status: BrowserStatus }>('/api/browser/stop', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  /** V9：列出会话的全部子任务。 */
+  listSubagents: (sessionId: string) =>
+    request<{ subagents: SubagentRecord[] }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/subagents`,
+    ),
+  /** V9：读取子任务事件日志。 */
+  subagentEvents: (sessionId: string, subSessionId: string) =>
+    request<SubagentEventsResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/subagents/${encodeURIComponent(subSessionId)}/events`,
+    ),
+  /** V9：取消单个运行中的子任务。 */
+  cancelSubagent: (sessionId: string, subSessionId: string) =>
+    request<{ ok: boolean; message: string }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/subagents/${encodeURIComponent(subSessionId)}/cancel`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  /** V9：安全清理子任务的 worktree。 */
+  cleanupSubagentWorktree: (sessionId: string, subSessionId: string) =>
+    request<{ ok: boolean; message: string }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/subagents/${encodeURIComponent(subSessionId)}/worktree`,
+      { method: 'DELETE' },
+    ),
 
   listSessions: () => request<SessionSummary[]>('/api/sessions'),
   createSession: (body: CreateSessionRequest) =>

@@ -16,6 +16,7 @@ import type {
   Settings,
   SkillSummary,
   SshProfileView,
+  SubagentRecord,
   ToolStepView,
 } from '@nexus/protocol';
 import {
@@ -33,6 +34,16 @@ export interface Toast {
   id: number;
   kind: 'error' | 'success' | 'info';
   text: string;
+}
+
+/** V9：子任务事件日志条目（与后端 `SubagentEventsResponse` 对齐）。 */
+export interface SubagentEventView {
+  type: string;
+  step: number;
+  toolName: string | null;
+  message: string;
+  status: string;
+  timestamp: string;
 }
 
 export interface StreamBuffer {
@@ -127,6 +138,16 @@ export interface AppState {
   /** V4：抽屉打开时应直接定位的检查点 id。 */
   changesDrawerCheckpointId: string | null;
 
+  /* V9：后台并行子任务看板 */
+  /** 当前会话的全部子任务记录。 */
+  subagents: SubagentRecord[];
+  /** 展开查看的事件日志（按子任务 id 索引）。 */
+  subagentEvents: Record<string, SubagentEventView[]>;
+  /** 当前展开的子任务 id。 */
+  expandedSubagentId: string | null;
+  /** 子任务看板抽屉开关。 */
+  subagentsDrawerOpen: boolean;
+
   /* V2：三层记忆与草稿 */
   memoryLayers: { user: MemoryDocument; global: MemoryDocument; project: MemoryDocument } | null;
   knownProjects: { projectHash: string; workspaceRoot: string; updatedAt: string | null }[];
@@ -180,6 +201,14 @@ export interface AppState {
   loadSshProfiles: () => Promise<void>;
   openChangesDrawer: (checkpointId?: string) => void;
   closeChangesDrawer: () => void;
+  /* V9：子任务看板 */
+  loadSubagents: () => Promise<void>;
+  openSubagentEvents: (subSessionId: string) => Promise<void>;
+  closeSubagentEvents: () => void;
+  cancelSubagent: (subSessionId: string) => Promise<boolean>;
+  cleanupSubagentWorktree: (subSessionId: string) => Promise<{ ok: boolean; message: string }>;
+  openSubagentsDrawer: () => void;
+  closeSubagentsDrawer: () => void;
   /** 重新拉取当前会话视图（不重连 SSE，不清空流式缓冲）。 */
   refreshCurrentView: () => Promise<void>;
 
@@ -304,6 +333,11 @@ export const useAppStore = create<AppState>((set, get) => {
       get().pushToast('info', event.message || '某层长期记忆超过 8KB 上限，已按行截断');
       return;
     }
+    if (event.type === 'runtime/subagent-progress') {
+      // V9：子任务实时进度 → 立即刷新看板（徽章计数随之更新）
+      void get().loadSubagents();
+      return;
+    }
     if (event.type === 'runtime/session-state') {
       applySessionState(event.view as SessionView);
       return;
@@ -416,6 +450,10 @@ export const useAppStore = create<AppState>((set, get) => {
     sshProfiles: [],
     changesDrawerOpen: false,
     changesDrawerCheckpointId: null,
+    subagents: [],
+    subagentEvents: {},
+    expandedSubagentId: null,
+    subagentsDrawerOpen: false,
 
     memoryLayers: null,
     knownProjects: [],
@@ -751,6 +789,65 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch (err) {
         report(err);
       }
+    },
+
+    /* --------------------------- V9 子任务看板 --------------------------- */
+
+    async loadSubagents() {
+      const sessionId = get().activeSessionId;
+      if (!sessionId) {
+        set({ subagents: [] });
+        return;
+      }
+      try {
+        const { subagents } = await api.listSubagents(sessionId);
+        set({ subagents });
+      } catch {
+        /* 看板刷新失败不影响主流程 */
+      }
+    },
+
+    async openSubagentEvents(subSessionId) {
+      const sessionId = get().activeSessionId;
+      if (!sessionId) return;
+      set({ expandedSubagentId: subSessionId });
+      try {
+        const response = await api.subagentEvents(sessionId, subSessionId);
+        set((state) => ({
+          subagentEvents: { ...state.subagentEvents, [subSessionId]: response.events },
+        }));
+      } catch {
+        /* 事件日志读取失败不影响主流程 */
+      }
+    },
+
+    closeSubagentEvents() {
+      set({ expandedSubagentId: null });
+    },
+
+    async cancelSubagent(subSessionId) {
+      const sessionId = get().activeSessionId;
+      if (!sessionId) return false;
+      const result = await api.cancelSubagent(sessionId, subSessionId);
+      await get().loadSubagents();
+      return result.ok;
+    },
+
+    async cleanupSubagentWorktree(subSessionId) {
+      const sessionId = get().activeSessionId;
+      if (!sessionId) return { ok: false, message: '没有活动会话' };
+      const result = await api.cleanupSubagentWorktree(sessionId, subSessionId);
+      await get().loadSubagents();
+      return result;
+    },
+
+    openSubagentsDrawer() {
+      set({ subagentsDrawerOpen: true });
+      void get().loadSubagents();
+    },
+
+    closeSubagentsDrawer() {
+      set({ subagentsDrawerOpen: false });
     },
 
     openChangesDrawer(checkpointId) {

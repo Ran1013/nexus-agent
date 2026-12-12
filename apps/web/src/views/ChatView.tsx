@@ -11,6 +11,7 @@ import { PlanCard } from '../components/PlanCard';
 import { QuestionCard } from '../components/QuestionCard';
 import { DraftCard } from '../components/DraftCard';
 import { WorkspaceChangesDrawer } from '../components/WorkspaceChangesDrawer';
+import { SubagentsDrawer } from '../components/SubagentsDrawer';
 import { EmptyState } from '../components/ui';
 
 export function ChatView() {
@@ -21,6 +22,7 @@ export function ChatView() {
   const loadDrafts = useAppStore((s) => s.loadDrafts);
   const changesOpen = useAppStore((s) => s.changesDrawerOpen);
   const closeChanges = useAppStore((s) => s.closeChangesDrawer);
+  const subagentsOpen = useAppStore((s) => s.subagentsDrawerOpen);
   const openChanges = useAppStore((s) => s.openChangesDrawer);
   const forkFromMessage = useAppStore((s) => s.forkFromMessage);
 
@@ -128,6 +130,11 @@ export function ChatView() {
       {changesOpen ? (
         <div className="w-[26rem] shrink-0" style={{ maxWidth: '42vw' }}>
           <WorkspaceChangesDrawer onClose={closeChanges} />
+        </div>
+      ) : null}
+      {subagentsOpen ? (
+        <div className="w-[24rem] shrink-0" style={{ maxWidth: '38vw' }}>
+          <SubagentsDrawer />
         </div>
       ) : null}
     </div>

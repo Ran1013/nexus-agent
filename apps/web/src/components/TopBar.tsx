@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Download, GitBranch, LogOut, Moon, Sun } from 'lucide-react';
+import { Download, GitBranch, LogOut, Moon, Sun, Users } from 'lucide-react';
 import { useAppStore } from '../store/appStore';
 
 const THEME_KEY = 'nexus.theme';
@@ -20,6 +20,9 @@ export function TopBar() {
   const signOut = useAppStore((s) => s.signOut);
   const view = useAppStore((s) => s.view);
   const exportCurrentSession = useAppStore((s) => s.exportCurrentSession);
+  const subagents = useAppStore((s) => s.subagents);
+  const openSubagentsDrawer = useAppStore((s) => s.openSubagentsDrawer);
+  const runningSubagents = subagents.filter((item) => item.status === 'running').length;
   const [theme, setTheme] = useState<'light' | 'dark'>(initialTheme);
 
   useEffect(() => {
@@ -61,6 +64,22 @@ export function TopBar() {
         </span>
       ) : null}
       <div className="flex-1" />
+      <button
+        type="button"
+        className="btn btn-ghost inline-flex items-center gap-1 px-2"
+        title="打开子任务协作看板"
+        onClick={() => openSubagentsDrawer()}
+      >
+        <Users size={14} />
+        {subagents.length > 0 ? (
+          <span
+            className={runningSubagents > 0 ? 'animate-pulse' : undefined}
+            style={{ color: runningSubagents > 0 ? 'var(--app-accent)' : 'var(--app-muted)' }}
+          >
+            {runningSubagents > 0 ? `${runningSubagents} 运行中` : `${subagents.length}`}
+          </span>
+        ) : null}
+      </button>
       <button
         type="button"
         className="btn btn-ghost px-2"
