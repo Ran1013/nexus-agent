@@ -47,6 +47,49 @@ async function writeFileAtomic(file: string, content: string, mode?: number): Pr
 }
 
 /**
+ * 解析记忆正文中的 `#标签`。
+ *
+ * 规则：
+ * - 标签形如 `#foo` / `#foo-bar` / `#中文`；
+ * - 数字开头的（`#1`）不算标签（多半是标题编号）；
+ * - 重复标签去重，顺序按首次出现。
+ */
+export function extractTags(content: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const pattern = /(^|[^\w#])#([A-Za-z一-龥][\w一-龥-]*)/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(content)) !== null) {
+    const tag = match[2] as string;
+    const key = tag.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(tag);
+  }
+  return out;
+}
+
+/**
+ * 按标签过滤记忆正文：只保留命中该标签的行。
+ *
+ * 命中判定大小写不敏感；无匹配时返回空数组。
+ */
+export function filterByTag(content: string, tag: string): string {
+  const target = tag.trim().toLowerCase();
+  if (!target) return content;
+  const pattern = new RegExp(`(^|[^\\w#])#${escapeRegExp(target)}([^\\w一-龥-]|$)`, 'i');
+  return content
+    .split('\n')
+    .filter((line) => pattern.test(line))
+    .join('\n');
+}
+
+/** 转义正则元字符。 */
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
  * 三层 Markdown 长期记忆仓库。
  *
  * - user   → <stateRoot>/memory/USER.local.md
@@ -113,7 +156,52 @@ export class MemoryStore {
       limitBytes: MEMORY_LIMIT_BYTES,
       exceeded: byteLength > MEMORY_LIMIT_BYTES,
       updatedAt,
+      tags: extractTags(content),
     };
+  }
+
+  /**
+   * 枚举三层记忆中的全部 `#标签`。
+   *
+   * @param workspaceRoot 读取项目记忆时需要的工作区根目录（缺省跳过项目层）。
+   */
+  async listTags(workspaceRoot?: string): Promise<string[]> {
+    const scopes: MemoryScope[] = ['user', 'global'];
+    const seen = new Map<string, string>();
+    for (const scope of scopes) {
+      const doc = await this.read(scope);
+      for (const tag of doc.tags ?? []) {
+        const key = tag.toLowerCase();
+        if (!seen.has(key)) seen.set(key, tag);
+      }
+    }
+    if (workspaceRoot) {
+      const doc = await this.read('project', workspaceRoot);
+      for (const tag of doc.tags ?? []) {
+        const key = tag.toLowerCase();
+        if (!seen.has(key)) seen.set(key, tag);
+      }
+    }
+    return [...seen.values()].sort((a, b) => a.localeCompare(b));
+  }
+
+  /**
+   * 按标签读取记忆（三层合并）。
+   *
+   * 返回每层中命中该标签的行；未命中任何内容时各层 content 为空串。
+   */
+  async readByTag(
+    tag: string,
+    workspaceRoot?: string,
+  ): Promise<{ tag: string; documents: MemoryDocument[]; tags: string[] }> {
+    const scopes: MemoryScope[] = ['user', 'global'];
+    if (workspaceRoot) scopes.push('project');
+    const documents: MemoryDocument[] = [];
+    for (const scope of scopes) {
+      const doc = await this.read(scope, scope === 'project' ? workspaceRoot : undefined);
+      documents.push({ ...doc, content: filterByTag(doc.content, tag) });
+    }
+    return { tag, documents, tags: await this.listTags(workspaceRoot) };
   }
 
   /* ------------------------------ 写入 ------------------------------ */

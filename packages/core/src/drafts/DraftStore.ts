@@ -9,11 +9,13 @@ import type {
   DraftPayload,
   DraftProposal,
   DraftTargetScope,
+  MemoryConflict,
 } from '@nexus/protocol';
 import { nexusPaths } from '../paths.js';
 import { ConflictError, NotFoundError, ValidationError } from '../errors.js';
 import { MemoryGuard } from '../memory/MemoryGuard.js';
 import { MemoryStore } from '../memory/MemoryStore.js';
+import { MemoryConflictDetector } from '../memory/MemoryConflictDetector.js';
 import { diffLines } from './diff.js';
 
 export interface DraftStoreOptions {
@@ -234,13 +236,43 @@ export class DraftStore {
     return diffLines(current, target);
   }
 
-  /** 列表接口用的详情（附加实时 Diff 与目标路径）。 */
+  /**
+   * 列表接口用的详情（附加实时 Diff、目标路径与记忆冲突检测结果）。
+   *
+   * V10：记忆类草稿会自动与既有记忆比对，识别矛盾 / 重复，
+   * 让用户在采纳前就能看到「这和已有记忆打架了」。
+   */
   async detail(draft: DraftProposal): Promise<DraftDetail> {
-    return {
+    const detail: DraftDetail = {
       ...draft,
       diff: await this.diff(draft),
       targetPath: this.targetPath(draft),
     } as DraftDetail;
+    if (draft.kind === 'memory') {
+      detail.conflicts = await this.detectConflicts(draft);
+    }
+    return detail;
+  }
+
+  /**
+   * 检测记忆草稿与既有记忆的冲突。
+   *
+   * 比对对象是目标层记忆的现有全文；草稿正文按行拆分逐条比对。
+   */
+  async detectConflicts(draft: DraftProposal): Promise<MemoryConflict[]> {
+    if (draft.kind !== 'memory') return [];
+    const existing = (await this.memoryStore.read(draft.scope, draft.workspaceRoot)).content;
+    if (!existing.trim()) return [];
+    const proposedText =
+      draft.operation === 'replace' ? (draft.proposedContent ?? '') : draft.proposedBlock;
+    const detector = new MemoryConflictDetector();
+    const conflicts: MemoryConflict[] = [];
+    for (const line of proposedText.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      conflicts.push(...detector.detect(existing, trimmed));
+    }
+    return conflicts;
   }
 
   /* ------------------------------ 采纳 / 丢弃 -------------------------- */

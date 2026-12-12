@@ -11,6 +11,8 @@ import type {
   CronRunRecord,
   CronTask,
   WebhookConfig,
+  ContextBudgetSnapshot,
+  ContextCompactResult,
 } from '@nexus/protocol';
 import { nexusPaths, resolveStateRoot, sessionDir, type NexusPaths } from '../paths.js';
 import { ConfigStore } from '../config/ConfigStore.js';
@@ -79,6 +81,7 @@ import { GoalDriver } from '../goal/GoalDriver.js';
 import { CronScheduler, type CronTriggerOutcome } from '../cron/CronScheduler.js';
 import { CronRunStore } from '../cron/CronRunStore.js';
 import { WebhookStore } from '../cron/WebhookStore.js';
+import { ContextMeter, DEFAULT_CONTEXT_WINDOW } from '../loop/ContextMeter.js';
 import { PluginRegistry } from '../plugins/PluginRegistry.js';
 import { createSessionStatsPlugin } from '../plugins/examples/sessionStatsPlugin.js';
 import { MemoryPlugin } from '../plugins/builtin/memoryPlugin.js';
@@ -206,6 +209,8 @@ export class HarnessHost implements HostFacade {
   readonly cronRuns: CronRunStore;
   /** V10：入站 Webhook 仓库（密钥 nx1: 加密存储）。 */
   readonly webhooks: WebhookStore;
+  /** V10：上下文水位计量与本地压缩器。 */
+  readonly contextMeter: ContextMeter;
   /** V5：会话预算快照缓存（投影进会话视图）。 */
   private readonly usageSnapshots = new Map<string, SessionBudgetSnapshot>();
 
@@ -323,6 +328,7 @@ export class HarnessHost implements HostFacade {
       stateRoot: this.stateRoot,
       sealer: new SecretSealer(this.paths.localKeyFile),
     });
+    this.contextMeter = new ContextMeter();
 
     this.cron = new CronScheduler({
       config: this.config,
@@ -1390,6 +1396,8 @@ export class HarnessHost implements HostFacade {
     try {
       const outcome = await loop.runTurn(prompt, source, options);
       await this.notifyTurnCompleted(session, outcome);
+      // V10：轮次结束后广播上下文水位（前端顶部水位条实时更新）
+      this.broadcastContextUsage(session);
     } finally {
       runtime.currentLoop = null;
       await this.goalDriver.afterTurn(session);
@@ -1659,6 +1667,59 @@ export class HarnessHost implements HostFacade {
       onUsage: async (usage) => {
         await this.recordUsage(session, usage, 'compaction');
       },
+    });
+  }
+
+  /* --------------------------- V10 上下文可观测 ------------------------ */
+
+  /**
+   * 取会话的上下文水位快照。
+   *
+   * 上下文窗口优先取模型声明的 `contextWindow`，缺省用默认窗口。
+   */
+  getContextSnapshot(sessionId: string): ContextBudgetSnapshot {
+    const session = this.getSession(sessionId);
+    if (!session) throw new NotFoundError(`会话不存在：${sessionId}`);
+    return this.contextMeter.buildSnapshot(session, this.resolveContextWindow(session));
+  }
+
+  /**
+   * 手动压缩会话上下文（纯本地、零模型调用）。
+   *
+   * 压缩后写入 `session/compacted` 事件并广播 `runtime/context-usage`。
+   */
+  async compactSessionContext(sessionId: string): Promise<ContextCompactResult> {
+    const session = this.getSession(sessionId);
+    if (!session) throw new NotFoundError(`会话不存在：${sessionId}`);
+    const result = await this.contextMeter.compactSession(session, {
+      contextWindow: this.resolveContextWindow(session),
+    });
+    this.broadcastContextUsage(session);
+    return result;
+  }
+
+  /** 解析会话的上下文窗口（模型声明优先）。 */
+  private resolveContextWindow(session: Session): number {
+    const providerId = session.providerId;
+    const modelId = session.modelId;
+    if (!providerId || !modelId) return DEFAULT_CONTEXT_WINDOW;
+    const provider = this.config.readProviders()[providerId];
+    const descriptor = provider?.models.find((m) => m.id === modelId);
+    return descriptor?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
+  }
+
+  /** 广播上下文水位事件（SSE）。 */
+  private broadcastContextUsage(session: Session): void {
+    const snapshot = this.contextMeter.buildSnapshot(session, this.resolveContextWindow(session));
+    session.emitRuntime({
+      type: 'runtime/context-usage',
+      sessionId: session.id,
+      estimatedTokens: snapshot.estimatedTokens,
+      contextWindow: snapshot.contextWindow,
+      utilization: snapshot.utilization,
+      warningLevel: snapshot.warningLevel,
+      messageCount: snapshot.messageCount,
+      compactedCount: snapshot.compactedCount,
     });
   }
 
