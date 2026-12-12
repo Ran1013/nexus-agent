@@ -11,6 +11,7 @@ import type {
 import { nexusPaths, type NexusPaths } from '../paths.js';
 import { NotFoundError, ValidationError } from '../errors.js';
 import { SecretSealer } from '../security/SecretSealer.js';
+import { sanitizeExportText } from '../session/SessionExporter.js';
 
 export interface WebhookStoreOptions {
   stateRoot: string;
@@ -375,6 +376,7 @@ export class WebhookStore {
     } catch {
       json = '"[无法序列化的载荷]"';
     }
+    json = sanitizeExportText(json);
     if (json.length > maxChars) {
       json = `${json.slice(0, maxChars)}…[已截断]`;
     }
