@@ -97,6 +97,8 @@ export const SettingsSchema = z.object({
   budget: BudgetConfigSchema.default({}),
   /** V8：语音（STT / TTS）设置。 */
   voice: VoiceSettingsSchema.optional(),
+  /** V11：首次启动引导向导是否已完成。 */
+  onboardingCompleted: z.boolean().default(false),
 });
 export type Settings = z.infer<typeof SettingsSchema>;
 

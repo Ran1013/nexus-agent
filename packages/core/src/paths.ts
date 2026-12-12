@@ -68,6 +68,8 @@ export interface NexusPaths {
   cronRunsDir: string;
   /** V10：入站 Webhook 定义文件（密钥以 nx1: 密文落盘，受 PathFence 保护）。 */
   webhooksFile: string;
+  /** V11：技能启停状态文件（0600 落盘，受 PathFence 保护）。 */
+  skillsStateFile: string;
 }
 
 export function nexusPaths(stateRoot: string): NexusPaths {
@@ -111,6 +113,8 @@ export function nexusPaths(stateRoot: string): NexusPaths {
     // V10：Cron 运行历史与入站 Webhook 定义（均受 PathFence 保护）
     cronRunsDir: path.join(stateRoot, 'cron', 'runs'),
     webhooksFile: path.join(stateRoot, 'webhooks.json'),
+    // V11：技能启停状态（0600）
+    skillsStateFile: path.join(stateRoot, 'skills-state.json'),
   };
 }
 

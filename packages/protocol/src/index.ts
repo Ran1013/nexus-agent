@@ -16,3 +16,5 @@ export * from './browser.js';
 export * from './subagents.js';
 export * from './cron.js';
 export * from './context.js';
+export * from './skills.js';
+export * from './deploy.js';

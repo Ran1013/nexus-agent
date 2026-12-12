@@ -114,6 +114,8 @@ export class PathFence {
       path.join(this.stateRoot, 'cron'),
       // V10：入站 Webhook 定义（内含 nx1: 密文密钥，绝不允许模型读取）
       path.join(this.stateRoot, 'webhooks.json'),
+      // V11：技能启停状态（模型绝不允许篡改技能启停开关）
+      path.join(this.stateRoot, 'skills-state.json'),
     ];
     // 软链接别名（macOS /var → /private/var）必须一并纳入受保护前缀，
     // 否则同一目录会被 Seatbelt profile 与同步判定当成两个不同路径。
@@ -133,6 +135,7 @@ export class PathFence {
         'browser-profile',
         'cron',
         'webhooks.json',
+        'skills-state.json',
       ]) {
         out.push(path.join(this.rawStateRoot, rel));
       }

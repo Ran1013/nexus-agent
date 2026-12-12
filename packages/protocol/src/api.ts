@@ -250,6 +250,8 @@ export const SkillSummarySchema = z.object({
   description: z.string().default(''),
   source: z.enum(['project', 'user']),
   path: z.string(),
+  /** V11：技能是否处于启用态（停用后不再注入系统提示词）。 */
+  enabled: z.boolean().default(true),
 });
 export type SkillSummary = z.infer<typeof SkillSummarySchema>;
 
