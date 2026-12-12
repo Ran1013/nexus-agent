@@ -19,6 +19,17 @@ export const DEFAULT_KEEP_RECENT_MESSAGES = 6;
 /** 摘要正文的最大长度。 */
 export const CONTEXT_SUMMARY_MAX_CHARS = 4000;
 
+/**
+ * 摘要预算系数：摘要长度上限 = 被压缩内容的字符数 / 该系数。
+ *
+ * 关键设计：摘要必须**明显小于**它所替代的原文，否则「压缩」名存实亡
+ * （压缩后 Token 不降反升）。系数 4 表示摘要最多占原文的四分之一。
+ */
+export const CONTEXT_SUMMARY_BUDGET_RATIO = 4;
+
+/** 摘要的最小预算（字符数）。 */
+export const CONTEXT_SUMMARY_MIN_BUDGET = 60;
+
 /** 摘要预览的最大长度。 */
 export const CONTEXT_SUMMARY_PREVIEW_CHARS = 500;
 
@@ -199,7 +210,15 @@ export class ContextMeter {
 
     const older = messages.slice(0, messages.length - keep);
     const recent = messages.slice(messages.length - keep);
-    const summary = buildStructuredSummary(older);
+
+    // 摘要预算按被替换内容的规模自适应：必须明显小于原文，压缩才有意义。
+    const replacedChars = older.reduce((sum, m) => sum + m.content.length, 0);
+    const budget = Math.min(
+      CONTEXT_SUMMARY_MAX_CHARS,
+      Math.max(CONTEXT_SUMMARY_MIN_BUDGET, Math.floor(replacedChars / CONTEXT_SUMMARY_BUDGET_RATIO)),
+    );
+
+    const summary = buildStructuredSummary(older, budget);
     const after = ContextMeter.estimateMessages([
       { role: 'summary', content: summary },
       ...recent,
@@ -241,8 +260,11 @@ export function classifyUtilization(utilization: number): ContextWarningLevel {
  *
  * 摘要保留三件事：用户提过的目标、已经得出的结论、用过的工具。
  * 纯本地生成，零模型调用，结果确定。
+ *
+ * `budget` 是摘要的字符预算：超出部分会被裁掉，
+ * 保证摘要永远小于它所替代的原文（否则压缩就是负收益）。
  */
-export function buildStructuredSummary(messages: MeteredMessage[]): string {
+export function buildStructuredSummary(messages: MeteredMessage[], budget = CONTEXT_SUMMARY_MAX_CHARS): string {
   const goals: string[] = [];
   const conclusions: string[] = [];
   const tools = new Set<string>();
@@ -273,9 +295,7 @@ export function buildStructuredSummary(messages: MeteredMessage[]): string {
   }
 
   const text = lines.join('\n');
-  return text.length > CONTEXT_SUMMARY_MAX_CHARS
-    ? `${text.slice(0, CONTEXT_SUMMARY_MAX_CHARS)}…`
-    : text;
+  return text.length > budget ? `${text.slice(0, Math.max(1, budget - 1))}…` : text;
 }
 
 /** 取第一行有实际内容的文本（去掉空行与纯标记行）。 */

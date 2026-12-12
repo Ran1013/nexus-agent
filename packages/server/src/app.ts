@@ -31,6 +31,8 @@ import {
   TestModelRequestSchema,
   WebToolsTestRequestSchema,
   WebToolsUpdateRequestSchema,
+  WebhookCreateRequestSchema,
+  WebhookUpdateRequestSchema,
   type FeishuChannelView,
   type ProviderView,
   type WebToolsConfig,
@@ -191,8 +193,61 @@ export function createApp(options: AppOptions): Hono {
     }),
   );
 
-  app.use('/api/*', createAuthMiddleware({ token: options.token, getPort: options.getPort }));
+  /* ---------------------- V10 入站 Webhook（不走 Bearer 鉴权） ---------------------- */
 
+  /**
+   * 入站 Webhook 触发端点。
+   *
+   * 安全红线（与 `/api/*` 的 Bearer 鉴权**完全独立**）：
+   * - 不走 Bearer 中间件：外部系统没有本地 token，鉴权靠 HMAC 签名；
+   * - 必须带 `X-Nexus-Signature: sha256=<hex>` 与 `X-Nexus-Timestamp`；
+   * - 签名用 `crypto.timingSafeEqual` 定长比较；
+   * - 时间戳 ±5 分钟窗口防重放；
+   * - 请求体 256 KB 上限；
+   * - 单 hook 每分钟限流。
+   *
+   * 本路由必须注册在 `app.use('/api/*')` **之前**：Hono 按注册顺序匹配，
+   * 先注册才能真正绕开 Bearer 中间件。
+   */
+  app.post('/api/webhooks/inbound/:hookId', async (c) => {
+    const hookId = c.req.param('hookId');
+    const rawBody = await c.req.text();
+    const signature = c.req.header('x-nexus-signature');
+    const timestamp = c.req.header('x-nexus-timestamp');
+
+    const verdict = await host.webhooks.verifyInbound({
+      hookId,
+      rawBody,
+      signature,
+      timestamp,
+    });
+    if (!verdict.ok) {
+      // 状态码语义：限流 429、体积超限 413、其余一律 401（不泄露 hook 是否存在之外的信息）
+      const status =
+        verdict.reason === 'rate_limited'
+          ? 429
+          : verdict.reason === 'body_too_large'
+            ? 413
+            : 401;
+      return c.json({ error: verdict.message, reason: verdict.reason }, status);
+    }
+
+    let payload: unknown = null;
+    try {
+      payload = rawBody ? JSON.parse(rawBody) : null;
+    } catch {
+      payload = rawBody;
+    }
+
+    try {
+      const record = await host.triggerWebhook(verdict.hook, payload);
+      return c.json({ ok: true, runId: record.runId, taskId: record.taskId }, 202);
+    } catch (err) {
+      return c.json({ error: `触发失败：${(err as Error).message}` }, 500);
+    }
+  });
+
+  app.use('/api/*', createAuthMiddleware({ token: options.token, getPort: options.getPort }));
   /* --------------------------- 会话 --------------------------- */
 
   app.get('/api/sessions', (c) => c.json(host.listSessionSummaries()));
@@ -468,14 +523,26 @@ export function createApp(options: AppOptions): Hono {
 
   /* --------------------------- 长期记忆与草稿 --------------------------- */
 
+  /**
+   * 读取三层长期记忆。
+   *
+   * V10：支持 `?tag=<标签>` 过滤——只返回命中该标签的行，
+   * 并一并返回全量标签列表（前端标签筛选芯片栏用）。
+   */
   app.get('/api/memory', async (c) => {
     const workspacePath = c.req.query('workspacePath') || undefined;
+    const tag = c.req.query('tag')?.trim() || '';
+    const tags = await host.memoryStore.listTags(workspacePath);
+    if (tag) {
+      const filtered = await host.memoryStore.readByTag(tag, workspacePath);
+      return c.json({ layers: filtered.layers, tags: filtered.tags, tag, knownProjects: await host.memoryStore.knownProjects() });
+    }
     const layers = {
       user: await host.memoryStore.read('user', workspacePath),
       global: await host.memoryStore.read('global', workspacePath),
       project: await host.memoryStore.read('project', workspacePath),
     };
-    return c.json({ layers, knownProjects: await host.memoryStore.knownProjects() });
+    return c.json({ layers, tags, knownProjects: await host.memoryStore.knownProjects() });
   });
 
   app.put('/api/memory', async (c) => {
@@ -574,6 +641,89 @@ export function createApp(options: AppOptions): Hono {
     const ok = await host.cron.runNow(c.req.param('id'));
     if (!ok) return c.json({ error: '任务不存在' }, 404);
     return c.json({ ok: true });
+  });
+
+  /**
+   * V10：查看某个定时任务的历史运行记录（按时间倒序分页）。
+   */
+  app.get('/api/cron/:id/runs', async (c) => {
+    const limitRaw = Number(c.req.query('limit') ?? 50);
+    const offsetRaw = Number(c.req.query('offset') ?? 0);
+    const page = await host.cronRuns.page(c.req.param('id'), {
+      limit: Number.isFinite(limitRaw) ? limitRaw : 50,
+      offset: Number.isFinite(offsetRaw) ? offsetRaw : 0,
+    });
+    return c.json(page);
+  });
+
+  /* --------------------------- V10 入站 Webhook 管理 --------------------------- */
+
+  /**
+   * 列出全部入站 Webhook。
+   *
+   * 安全红线：**只返回脱敏视图**（含 `hasSecret` 与掩码），绝不回显明文密钥。
+   */
+  app.get('/api/webhooks', async (c) => {
+    return c.json({ webhooks: await host.webhooks.listViews() });
+  });
+
+  /**
+   * 新建入站 Webhook。
+   *
+   * 明文密钥只在**这一次**响应里返回（供用户复制到外部系统），
+   * 落盘的一律是 `nx1:` 密文。
+   */
+  app.post('/api/webhooks', async (c) => {
+    const body = WebhookCreateRequestSchema.parse(await c.req.json());
+    const created = await host.webhooks.create(body);
+    return c.json(created, 201);
+  });
+
+  /**
+   * 更新入站 Webhook。
+   *
+   * 除非轮换了密钥（本次响应回显一次新明文），否则绝不回显任何明文密钥。
+   */
+  app.patch('/api/webhooks/:id', async (c) => {
+    const body = WebhookUpdateRequestSchema.parse(await c.req.json());
+    try {
+      const updated = await host.webhooks.update(c.req.param('id'), body);
+      return c.json(updated);
+    } catch (err) {
+      if (err instanceof NexusError) return c.json({ error: err.message }, 404);
+      throw err;
+    }
+  });
+
+  /** 删除入站 Webhook。 */
+  app.delete('/api/webhooks/:id', async (c) => {
+    const ok = await host.webhooks.remove(c.req.param('id'));
+    if (!ok) return c.json({ error: 'Webhook 不存在' }, 404);
+    return c.json({ ok: true });
+  });
+
+  /* --------------------------- V10 上下文与记忆 --------------------------- */
+
+  /** 查看会话上下文水位。 */
+  app.get('/api/sessions/:id/context', (c) => {
+    try {
+      const snapshot = host.getContextSnapshot(c.req.param('id'));
+      return c.json({ sessionId: c.req.param('id'), snapshot });
+    } catch (err) {
+      if (err instanceof NexusError) return c.json({ error: err.message }, 404);
+      throw err;
+    }
+  });
+
+  /** 手动压缩会话上下文。 */
+  app.post('/api/sessions/:id/compact', async (c) => {
+    try {
+      const result = await host.compactSessionContext(c.req.param('id'));
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof NexusError) return c.json({ error: err.message }, 404);
+      throw err;
+    }
   });
 
   /* --------------------------- 附件（图片 + 文档） --------------------------- */

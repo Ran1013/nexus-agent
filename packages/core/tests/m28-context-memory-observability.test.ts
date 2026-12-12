@@ -388,9 +388,10 @@ describe('V10 M2：草稿冲突附加与 #标签 筛选', () => {
     expect(tags).toContain('工作');
 
     const result = await host.memoryStore.readByTag('preference');
-    expect(result.documents.length).toBeGreaterThan(0);
-    const userDoc = result.documents.find((d) => d.scope === 'user');
-    expect(userDoc!.content).toContain('回答要简洁');
-    expect(userDoc!.content).not.toContain('pnpm');
+    expect(result.tag).toBe('preference');
+    const userDoc = result.layers.user;
+    expect(userDoc.content).toContain('回答要简洁');
+    expect(userDoc.content).not.toContain('pnpm');
+    expect(result.layers.global.content).toBe('');
   });
 });

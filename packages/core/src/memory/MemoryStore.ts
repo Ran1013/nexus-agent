@@ -189,19 +189,26 @@ export class MemoryStore {
    * 按标签读取记忆（三层合并）。
    *
    * 返回每层中命中该标签的行；未命中任何内容时各层 content 为空串。
+   * 返回结构与不筛选时保持一致（按 scope 键入），便于前端复用同一套渲染逻辑。
    */
   async readByTag(
     tag: string,
     workspaceRoot?: string,
-  ): Promise<{ tag: string; documents: MemoryDocument[]; tags: string[] }> {
-    const scopes: MemoryScope[] = ['user', 'global'];
-    if (workspaceRoot) scopes.push('project');
-    const documents: MemoryDocument[] = [];
-    for (const scope of scopes) {
-      const doc = await this.read(scope, scope === 'project' ? workspaceRoot : undefined);
-      documents.push({ ...doc, content: filterByTag(doc.content, tag) });
+  ): Promise<{
+    tag: string;
+    layers: Record<MemoryScope, MemoryDocument>;
+    tags: string[];
+  }> {
+    const layers: Record<MemoryScope, MemoryDocument> = {
+      user: await this.read('user'),
+      global: await this.read('global'),
+      project: await this.read('project', workspaceRoot),
+    };
+    for (const scope of ['user', 'global', 'project'] as MemoryScope[]) {
+      const doc = layers[scope];
+      layers[scope] = { ...doc, content: filterByTag(doc.content, tag) };
     }
-    return { tag, documents, tags: await this.listTags(workspaceRoot) };
+    return { tag, layers, tags: await this.listTags(workspaceRoot) };
   }
 
   /* ------------------------------ 写入 ------------------------------ */

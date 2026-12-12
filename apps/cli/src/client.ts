@@ -28,6 +28,11 @@ import type {
   BrowserStatusResponse,
   SubagentRecord,
   SubagentEventsResponse,
+  CronRunPage,
+  WebhookListResponse,
+  WebhookSecretResponse,
+  ContextSnapshotResponse,
+  ContextCompactResult,
 } from '@nexus/protocol';
 
 export interface MemoryOverview {
@@ -366,6 +371,38 @@ export class NexusClient {
 
   runCron(id: string): Promise<{ ok: boolean }> {
     return this.request(`/api/cron/${id}/run`, { method: 'POST' });
+  }
+
+  /* --------------------------- V10 自动化与可观测 --------------------------- */
+
+  /** 查看定时任务的历史运行记录。 */
+  listCronRuns(id: string, limit = 20): Promise<CronRunPage> {
+    return this.request(`/api/cron/${id}/runs?limit=${Math.max(1, Math.trunc(limit))}`);
+  }
+
+  /** 列出入站 Webhook（仅脱敏视图）。 */
+  listWebhooks(): Promise<WebhookListResponse> {
+    return this.request('/api/webhooks');
+  }
+
+  /** 新建入站 Webhook（本次响应会回显一次明文密钥）。 */
+  createWebhook(payload: unknown): Promise<WebhookSecretResponse> {
+    return this.request('/api/webhooks', { method: 'POST', body: JSON.stringify(payload) });
+  }
+
+  /** 删除入站 Webhook。 */
+  removeWebhook(id: string): Promise<{ ok: boolean }> {
+    return this.request(`/api/webhooks/${id}`, { method: 'DELETE' });
+  }
+
+  /** 查看会话上下文水位。 */
+  sessionContext(sessionId: string): Promise<ContextSnapshotResponse> {
+    return this.request(`/api/sessions/${encodeURIComponent(sessionId)}/context`);
+  }
+
+  /** 手动压缩会话上下文。 */
+  compactSession(sessionId: string): Promise<ContextCompactResult> {
+    return this.request(`/api/sessions/${encodeURIComponent(sessionId)}/compact`, { method: 'POST' });
   }
 
   /* --------------------------- V5 用量与预算 --------------------------- */

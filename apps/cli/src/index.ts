@@ -1061,6 +1061,142 @@ async function main(): Promise<void> {
       console.log(ok ? chalk.green('已触发执行。') : chalk.yellow('任务不存在。'));
     });
 
+  /**
+   * V10：查看定时任务的历史运行记录（按时间倒序）。
+   */
+  cron
+    .command('runs')
+    .description('查看定时任务的历史运行记录')
+    .argument('<taskId>', '任务 ID')
+    .option('--limit <n>', '返回条数（默认 20）')
+    .action(async (taskId: string, options: { limit?: string }) => {
+      const client = await connect();
+      const limit = Number(options.limit ?? 20);
+      const page = await client.listCronRuns(taskId, Number.isFinite(limit) ? limit : 20);
+      if (page.records.length === 0) {
+        console.log(chalk.yellow('该任务暂无运行记录。'));
+        return;
+      }
+      for (const record of page.records) {
+        const statusColor =
+          record.status === 'success' ? chalk.green : chalk.red;
+        console.log(
+          statusColor(record.status) +
+            chalk.dim(
+              `  ${record.startedAt}  来源=${record.triggerSource} 耗时=${record.durationMs}ms 尝试=${record.attempts} 推送=${record.deliveredTo}`,
+            ),
+        );
+        if (record.error) console.log(chalk.red(`    错误：${record.error}`));
+        else if (record.summary) console.log(chalk.dim(`    ${record.summary.slice(0, 120)}`));
+      }
+    });
+
+  /* --------------------------- V10 入站 Webhook --------------------------- */
+
+  const webhooks = program.command('webhooks').description('入站 Webhook 管理');
+  webhooks
+    .command('list')
+    .description('列出入站 Webhook（仅显示掩码密钥）')
+    .action(async () => {
+      const client = await connect();
+      const { webhooks: list } = await client.listWebhooks();
+      if (list.length === 0) {
+        console.log(chalk.yellow('尚未创建入站 Webhook。'));
+        return;
+      }
+      for (const hook of list) {
+        console.log(
+          chalk.bold(hook.id) +
+            chalk.dim(
+              `  ${hook.name}  启用=${hook.enabled}  密钥=${hook.maskedSecret ?? '未设置'}  限流=${hook.rateLimitPerMin}/分钟`,
+            ),
+        );
+        console.log(chalk.dim(`    模板：${hook.promptTemplate}`));
+      }
+    });
+
+  webhooks
+    .command('create')
+    .description('新建入站 Webhook')
+    .option('--name <name>', '名称')
+    .option('--template <template>', '提示词模板（支持 {{payload}}）')
+    .option('--secret <secret>', '签名密钥（缺省自动生成）')
+    .action(async (options: { name?: string; template?: string; secret?: string }) => {
+      const client = await connect();
+      const name = options.name ?? String((await text({ message: 'Webhook 名称' })) ?? '');
+      if (!name.trim()) {
+        console.log(chalk.red('名称不能为空。'));
+        return;
+      }
+      const template =
+        options.template ?? String((await text({ message: '提示词模板（支持 {{payload}}）' })) ?? '');
+      if (!template.trim()) {
+        console.log(chalk.red('提示词模板不能为空。'));
+        return;
+      }
+      const secret = options.secret ?? String((await text({ message: '签名密钥（留空自动生成）' })) ?? '');
+      const created = await client.createWebhook({
+        name: name.trim(),
+        promptTemplate: template,
+        ...(secret.trim() ? { secret: secret.trim() } : {}),
+      });
+      console.log(chalk.green('Webhook 已创建。'));
+      console.log(chalk.bold('请立即复制下面的密钥（只显示这一次）：'));
+      console.log(chalk.cyan(created.secret));
+      console.log(chalk.dim(`入站地址：/api/webhooks/inbound/${created.hook.id}`));
+    });
+
+  webhooks
+    .command('delete')
+    .description('删除入站 Webhook')
+    .argument('<id>', 'Webhook ID')
+    .action(async (id: string) => {
+      const client = await connect();
+      const ok = await client.removeWebhook(id);
+      console.log(ok ? chalk.green('Webhook 已删除。') : chalk.yellow('Webhook 不存在。'));
+    });
+
+  /* --------------------------- V10 上下文水位 --------------------------- */
+
+  program
+    .command('context')
+    .description('查看会话上下文水位')
+    .argument('<sessionId>', '会话 ID')
+    .action(async (sessionId: string) => {
+      const client = await connect();
+      const { snapshot } = await client.sessionContext(sessionId);
+      const percent = (snapshot.utilization * 100).toFixed(1);
+      const color =
+        snapshot.warningLevel === 'critical' ? chalk.red : snapshot.warningLevel === 'high' ? chalk.yellow : chalk.green;
+      console.log(
+        color(`水位：${snapshot.estimatedTokens} / ${snapshot.contextWindow} Token（${percent}%）`),
+      );
+      console.log(chalk.dim(`预警级别：${snapshot.warningLevel}`));
+      console.log(chalk.dim(`消息条数：${snapshot.messageCount}  压缩次数：${snapshot.compactedCount}`));
+      if (snapshot.lastCompactedAt) {
+        console.log(chalk.dim(`上次压缩：${snapshot.lastCompactedAt}`));
+      }
+    });
+
+  program
+    .command('compact')
+    .description('手动压缩会话上下文')
+    .argument('<sessionId>', '会话 ID')
+    .action(async (sessionId: string) => {
+      const client = await connect();
+      const result = await client.compactSession(sessionId);
+      if (!result.compacted) {
+        console.log(chalk.yellow('当前没有可压缩的历史对话。'));
+        return;
+      }
+      console.log(
+        chalk.green(
+          `压缩完成：${result.beforeTokens} → ${result.afterTokens} Token（节省 ${result.savedTokens}）`,
+        ),
+      );
+      console.log(chalk.dim(`摘要预览：${result.summaryPreview.slice(0, 200)}`));
+    });
+
   const memory = program.command('memory').description('三层长期记忆管理');
   memory
     .command('show')
