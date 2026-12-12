@@ -12,3 +12,5 @@ export * from './usage.js';
 export * from './knowledge.js';
 export * from './voice.js';
 export * from './feishuDocs.js';
+export * from './browser.js';
+export * from './subagents.js';

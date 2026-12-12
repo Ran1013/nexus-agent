@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  BrowserConfigSchema,
   CronConfigFileSchema,
   CronTaskSchema,
   McpConfigFileSchema,
@@ -11,6 +12,7 @@ import {
   WebToolsConfigSchema,
   SshProfileSchema,
   SshProfileViewSchema,
+  type BrowserConfig,
   type CronTask,
   type FeishuChannelConfig,
   type McpConfigFile,
@@ -25,6 +27,8 @@ import { z } from 'zod';
 import { nexusPaths, type NexusPaths } from '../paths.js';
 import { SecretSealer, isEncryptedSecret } from '../security/SecretSealer.js';
 import { validateSshTarget } from '../env/ssh/validateSshTarget.js';
+import { assertLoopbackCdpUrl } from '../browser/BrowserUrlGuard.js';
+import { ValidationError } from '../errors.js';
 
 /** SSH 档案配置文件结构。 */
 const SshProfilesFileSchema = z.object({
@@ -272,6 +276,33 @@ export class ConfigStore {
     return next.length !== tasks.length;
   }
 
+  /* ----------------------------- browser ------------------------------ */
+
+  /** 读取浏览器配置（`browser.json`）。 */
+  readBrowserConfig(): BrowserConfig {
+    const raw = readJsonIfExists(this.paths.browserFile);
+    return BrowserConfigSchema.parse(raw ?? {});
+  }
+
+  /**
+   * 写入浏览器配置。
+   *
+   * `cdpUrl` 只允许本机回环地址（附着模式严禁指向公网 / 局域网调试端口）。
+   */
+  writeBrowserConfig(patch: Partial<BrowserConfig>): BrowserConfig {
+    const current = this.readBrowserConfig();
+    const next = BrowserConfigSchema.parse({ ...current, ...patch });
+    if (next.cdpUrl) {
+      try {
+        assertLoopbackCdpUrl(next.cdpUrl);
+      } catch (err) {
+        throw new ValidationError((err as Error).message);
+      }
+    }
+    writeJsonAtomic(this.paths.browserFile, next);
+    return next;
+  }
+
   /* ------------------------------ ssh --------------------------------- */
 
   /** 读取全部 SSH 主机档案（privateKey 已解密，供内核内部使用）。 */
@@ -427,6 +458,7 @@ export function createConfigStore(stateRoot: string): ConfigStore {
 
 export const configSchemas = {
   settings: SettingsSchema,
+  browser: BrowserConfigSchema,
   provider: ProviderConfigSchema,
   cronTask: CronTaskSchema,
   z,

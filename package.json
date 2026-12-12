@@ -1,7 +1,7 @@
 {
   "name": "nexus-agent",
   "private": true,
-  "version": "1.0.0",
+  "version": "0.0.9",
   "description": "Nexus Agent — 本地可扩展 AI Agent 工具（CLI + 本地 Web 双入口）",
   "engines": {
     "node": ">=22",

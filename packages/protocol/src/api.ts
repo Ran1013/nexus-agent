@@ -10,6 +10,8 @@ import { AttachmentRefSchema, MessageOriginSchema } from './attachments.js';
 import { CheckpointSummarySchema } from './checkpoints.js';
 import { SessionEnvironmentSchema } from './ssh.js';
 import { SessionBudgetSnapshotSchema } from './usage.js';
+import { BrowserConfigSchema, BrowserStatusSchema } from './browser.js';
+import { SubagentRecordSchema } from './subagents.js';
 
 /* ---------------------------- 会话视图 ---------------------------- */
 
@@ -261,3 +263,45 @@ export const HealthResponseSchema = z.object({
   startedAt: z.string(),
 });
 export type HealthResponse = z.infer<typeof HealthResponseSchema>;
+
+/* --------------------------- V9 浏览器与子任务 --------------------------- */
+
+/** V9：浏览器配置读写请求体（部分更新）。 */
+export const BrowserConfigRequestSchema = BrowserConfigSchema.partial();
+export type BrowserConfigRequest = z.infer<typeof BrowserConfigRequestSchema>;
+
+/** V9：浏览器配置 + 运行态响应。 */
+export const BrowserStatusResponseSchema = z.object({
+  config: BrowserConfigSchema,
+  status: BrowserStatusSchema,
+});
+export type BrowserStatusResponse = z.infer<typeof BrowserStatusResponseSchema>;
+
+/** V9：子任务列表响应。 */
+export const SubagentListResponseSchema = z.object({
+  subagents: z.array(SubagentRecordSchema).default([]),
+});
+export type SubagentListResponse = z.infer<typeof SubagentListResponseSchema>;
+
+/** V9：子任务事件日志响应。 */
+export const SubagentEventsResponseSchema = z.object({
+  subSessionId: z.string(),
+  events: z.array(
+    z.object({
+      type: z.string(),
+      step: z.number().int().nonnegative().default(0),
+      toolName: z.string().nullable().default(null),
+      message: z.string().default(''),
+      status: z.string().default('running'),
+      timestamp: z.string(),
+    }),
+  ).default([]),
+});
+export type SubagentEventsResponse = z.infer<typeof SubagentEventsResponseSchema>;
+
+/** V9：通用操作结果。 */
+export const OperationResultSchema = z.object({
+  ok: z.boolean(),
+  message: z.string().default(''),
+});
+export type OperationResult = z.infer<typeof OperationResultSchema>;

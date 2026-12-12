@@ -60,6 +60,10 @@ export interface NexusPaths {
   knowledgeDir: string;
   /** V8：飞书文档互通缓存目录（导入的云端文档原件与提取文本）。 */
   feishuDocsDir: string;
+  /** V9：浏览器配置文件（连接模式、开关、CDP 地址）。 */
+  browserFile: string;
+  /** V9：隔离浏览器实例的用户数据目录（受 PathFence 保护）。 */
+  browserProfileDir: string;
 }
 
 export function nexusPaths(stateRoot: string): NexusPaths {
@@ -97,6 +101,9 @@ export function nexusPaths(stateRoot: string): NexusPaths {
     usageDir: path.join(stateRoot, 'usage'),
     knowledgeDir: path.join(stateRoot, 'knowledge'),
     feishuDocsDir: path.join(stateRoot, 'channels', 'feishu-docs'),
+    // V9：浏览器配置与隔离实例的用户数据目录（均受 PathFence 保护）
+    browserFile: path.join(stateRoot, 'browser.json'),
+    browserProfileDir: path.join(stateRoot, 'browser-profile'),
   };
 }
 

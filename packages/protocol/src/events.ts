@@ -236,6 +236,24 @@ export const SubagentSpawnedEventSchema = z.object({
   prompt: z.string(),
   mode: z.enum(['read-only', 'inherit', 'worktree']),
   depth: z.number().int(),
+  /** V9：是否为后台非阻塞派发（老事件缺省即同步等待）。 */
+  background: z.boolean().optional(),
+});
+
+/** V9：子任务实时进度事件（写入父会话日志，SSE 同步推送到看板）。 */
+export const SubagentProgressEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('subagent/progress'),
+  parentSessionId: z.string(),
+  subSessionId: z.string(),
+  role: z.string(),
+  /** 已推进的步序号（从 1 开始）。 */
+  step: z.number().int().nonnegative().default(0),
+  /** 触发进度的工具名（阶段切换时为空）。 */
+  toolName: z.string().nullable().default(null),
+  /** 可读进度描述。 */
+  message: z.string().default(''),
+  status: z.enum(['running', 'completed', 'failed', 'cancelled']).default('running'),
 });
 
 export const SubagentCompletedEventSchema = z.object({
@@ -310,6 +328,7 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   GoalChangeEventSchema,
   GoalRoundEventSchema,
   SubagentSpawnedEventSchema,
+  SubagentProgressEventSchema,
   SubagentCompletedEventSchema,
   CheckpointCreatedEventSchema,
   CheckpointRestoredEventSchema,
@@ -349,6 +368,16 @@ export const RuntimeStreamEventSchema = z.discriminatedUnion('type', [
     detail: z.string().optional(),
     durationMs: z.number().optional(),
     isError: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal('runtime/subagent-progress'),
+    sessionId: z.string(),
+    subSessionId: z.string(),
+    role: z.string(),
+    step: z.number().int().nonnegative().default(0),
+    toolName: z.string().nullable().default(null),
+    message: z.string().default(''),
+    status: z.enum(['running', 'completed', 'failed', 'cancelled']).default('running'),
   }),
   z.object({
     type: z.literal('runtime/session-state'),
