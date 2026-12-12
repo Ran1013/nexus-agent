@@ -356,9 +356,9 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  /** V10：更新入站 Webhook。 */
+  /** V10：更新入站 Webhook（响应绝不回显明文密钥）。 */
   updateWebhook: (id: string, body: Partial<WebhookView>) =>
-    request<{ hook: WebhookView; secret?: string }>(`/api/webhooks/${encodeURIComponent(id)}`, {
+    request<{ hook: WebhookView }>(`/api/webhooks/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(body),
     }),

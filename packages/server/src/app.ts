@@ -682,7 +682,8 @@ export function createApp(options: AppOptions): Hono {
   /**
    * 更新入站 Webhook。
    *
-   * 除非轮换了密钥（本次响应回显一次新明文），否则绝不回显任何明文密钥。
+   * 安全红线：响应**绝不**回显任何明文密钥（连轮换密钥也不例外——
+   * 明文由调用方自己提供，回显只会平白增加泄露面）。
    */
   app.patch('/api/webhooks/:id', async (c) => {
     const body = WebhookUpdateRequestSchema.parse(await c.req.json());

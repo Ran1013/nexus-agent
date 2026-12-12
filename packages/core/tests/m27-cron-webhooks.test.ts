@@ -168,18 +168,37 @@ describe('V10 M1：Webhook 密钥存储与脱敏视图', () => {
     expect(serialized).not.toContain('secret-bbbbbbbb');
   });
 
-  it('更新 hook 时即便传入新密钥也不回显明文（除轮换那一次）', async () => {
+  it('更新 hook 时绝不回显明文密钥（轮换也不例外）', async () => {
     const stateRoot = tempDir('nexus-m27-webhook-');
     const store = makeStore(stateRoot);
-    const { hook } = await store.create({ name: 'A', secret: 'secret-aaaaaaaa', promptTemplate: 'x' });
+    const { hook } = await store.create({
+      name: 'A',
+      secret: 'secret-aaaaaaaa',
+      promptTemplate: 'x',
+    });
     const updated = await store.update(hook.id, { name: 'A2' });
-    expect(updated.secret).toBeUndefined();
+    expect(updated).not.toHaveProperty('secret');
     expect(JSON.stringify(updated.hook)).not.toContain('secret-aaaaaaaa');
 
+    // 轮换密钥：明文由调用方提供，响应**绝不**回显
     const rotated = await store.update(hook.id, { secret: 'brand-new-secret' });
-    expect(rotated.secret).toBe('brand-new-secret');
+    expect(rotated).not.toHaveProperty('secret');
+    expect(JSON.stringify(rotated.hook)).not.toContain('brand-new-secret');
+
+    // 但新密钥确实生效了（用新密钥签名可以通过校验）
+    const body = 'payload';
+    const timestamp = String(Date.now());
+    const result = await store.verifyInbound({
+      hookId: hook.id,
+      rawBody: body,
+      signature: WebhookStore.sign('brand-new-secret', timestamp, body),
+      timestamp,
+    });
+    expect(result.ok).toBe(true);
+
     const raw = fs.readFileSync(nexusPaths(stateRoot).webhooksFile, 'utf8');
     expect(raw).not.toContain('brand-new-secret');
+    expect(raw).toContain('nx1:');
   });
 
   it('删除 hook 后列表为空', async () => {

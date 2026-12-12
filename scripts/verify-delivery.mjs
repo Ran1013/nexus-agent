@@ -4269,8 +4269,52 @@ fs.rmSync(v7Outside, { recursive: true, force: true });
     );
   }
 
-  /* ---------- V10-14：Webhook 签名算法与内核一致（防自说自话） ---------- */
+  /* ---------- V10-17：更新接口零明文回显（连轮换密钥也不例外） ---------- */
   {
+    const v10RotateSecret = 'v10-rotate-secret-value';
+    const v10Rotate = await jsonFetch(`/api/webhooks/${v10HookId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ secret: v10RotateSecret, name: 'V10 入站 Hook' }),
+    });
+    const v10RotateRaw = JSON.stringify(v10Rotate.body ?? {});
+    check(
+      'V10 更新 /api/webhooks/:id 零明文回显（轮换密钥也不例外）',
+      v10Rotate.status === 200 &&
+        !v10RotateRaw.includes(v10RotateSecret) &&
+        !v10RotateRaw.includes('"secret"'),
+      `status=${v10Rotate.status} 含明文=${v10RotateRaw.includes(v10RotateSecret)}`,
+    );
+
+    // 轮换后新密钥必须真的生效
+    const v10RotateBody = JSON.stringify({ rotated: true });
+    const v10RotateTs = String(Date.now());
+    const v10WithNew = await fetch(`${base}/api/webhooks/inbound/${v10HookId}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Nexus-Signature': v10Sign(v10RotateSecret, v10RotateTs, v10RotateBody),
+        'X-Nexus-Timestamp': v10RotateTs,
+      },
+      body: v10RotateBody,
+    });
+    const v10WithOld = await fetch(`${base}/api/webhooks/inbound/${v10HookId}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Nexus-Signature': v10Sign(v10WebhookSecret, v10RotateTs, v10RotateBody),
+        'X-Nexus-Timestamp': v10RotateTs,
+      },
+      body: v10RotateBody,
+    });
+    check(
+      'V10 轮换密钥后新密钥生效、旧密钥失效',
+      v10WithNew.status === 202 && v10WithOld.status === 401,
+      `新密钥=${v10WithNew.status} 旧密钥=${v10WithOld.status}`,
+    );
+  }
+
+  /* ---------- V10-14：Webhook 签名算法与内核一致（防自说自话） ---------- */  {
     const v10ProbeSecret = 'v10-probe-secret';
     const v10ProbeBody = '{"probe":true}';
     const v10ProbeTs = '1760000000000';

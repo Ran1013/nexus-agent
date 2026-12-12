@@ -209,22 +209,20 @@ export class WebhookStore {
   /**
    * 更新 hook。
    *
-   * 轮换密钥时返回新的**明文**密钥（仅此一次）；其余更新一律不回显明文。
+   * 轮换密钥时新明文**绝不**回显：调用方自己提供了明文，回显只会平白增加泄露面。
    */
   async update(
     id: string,
     request: WebhookUpdateRequest,
-  ): Promise<{ hook: WebhookView; secret?: string }> {
+  ): Promise<{ hook: WebhookView }> {
     return this.withWriteLock(async () => {
       const hooks = await this.load();
       const index = hooks.findIndex((hook) => hook.id === id);
       if (index < 0) throw new NotFoundError('Webhook 不存在');
       const current = hooks[index] as WebhookConfig;
-      let secret: string | undefined;
       let encrypted = current.secret;
       if (request.secret !== undefined) {
-        secret = request.secret;
-        encrypted = this.sealer.encrypt(secret);
+        encrypted = this.sealer.encrypt(request.secret);
       }
       const next: WebhookConfig = {
         ...current,
@@ -243,9 +241,9 @@ export class WebhookStore {
       };
       hooks[index] = next;
       await this.save(hooks);
-      return secret === undefined
-        ? { hook: this.toView(next) }
-        : { hook: this.toView(next), secret };
+      // 安全红线：更新响应**绝不**回显明文密钥。
+      // 轮换密钥时明文由调用方自己提供（它本来就持有），回显只会平白增加泄露面。
+      return { hook: this.toView(next) };
     });
   }
 

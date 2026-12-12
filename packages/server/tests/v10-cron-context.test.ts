@@ -338,7 +338,7 @@ describe('V10 服务端：入站 Webhook API', () => {
     }
   });
 
-  it('PATCH 更新 Webhook 且不回显明文密钥', async () => {
+  it('PATCH 更新 Webhook 且绝不回显明文密钥', async () => {
     const ctx = await startV10Daemon();
     try {
       const created = await fetch(`${ctx.base}/api/webhooks`, {
@@ -361,6 +361,59 @@ describe('V10 服务端：入站 Webhook API', () => {
       const raw = await res.text();
       expect(raw).not.toContain('abcdefghijklmnop');
       expect(raw).toContain('H2');
+    } finally {
+      await ctx.daemon.close();
+    }
+  });
+
+  it('PATCH 轮换密钥时响应同样不回显明文', async () => {
+    const ctx = await startV10Daemon();
+    try {
+      const created = await fetch(`${ctx.base}/api/webhooks`, {
+        method: 'POST',
+        headers: ctx.auth,
+        body: JSON.stringify({
+          name: 'H',
+          secret: 'abcdefghijklmnop',
+          promptTemplate: 'x',
+        }),
+      });
+      const { hook } = (await created.json()) as { hook: { id: string } };
+
+      const res = await fetch(`${ctx.base}/api/webhooks/${hook.id}`, {
+        method: 'PATCH',
+        headers: ctx.auth,
+        body: JSON.stringify({ secret: 'rotated-secret-value' }),
+      });
+      expect(res.status).toBe(200);
+      const raw = await res.text();
+      expect(raw).not.toContain('rotated-secret-value');
+      expect(raw).not.toContain('"secret"');
+
+      // 新密钥确实生效：旧密钥签名失败，新密钥签名通过
+      const body = JSON.stringify({ a: 1 });
+      const timestamp = String(Date.now());
+      const stale = await fetch(`${ctx.base}/api/webhooks/inbound/${hook.id}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Nexus-Signature': sign('abcdefghijklmnop', timestamp, body),
+          'X-Nexus-Timestamp': timestamp,
+        },
+        body,
+      });
+      expect(stale.status).toBe(401);
+
+      const fresh = await fetch(`${ctx.base}/api/webhooks/inbound/${hook.id}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Nexus-Signature': sign('rotated-secret-value', timestamp, body),
+          'X-Nexus-Timestamp': timestamp,
+        },
+        body,
+      });
+      expect(fresh.status).toBe(202);
     } finally {
       await ctx.daemon.close();
     }

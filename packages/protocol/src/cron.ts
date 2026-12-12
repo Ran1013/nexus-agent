@@ -128,7 +128,12 @@ export const WebhookCreateRequestSchema = z.object({
 });
 export type WebhookCreateRequest = z.infer<typeof WebhookCreateRequestSchema>;
 
-/** 更新 Webhook 的请求体（同样绝不回显明文密钥）。 */
+/**
+ * 更新 Webhook 的请求体。
+ *
+ * `secret` 用于轮换密钥：**明文只在这里出现一次**（由调用方提供），
+ * 更新响应绝不回显任何明文密钥。
+ */
 export const WebhookUpdateRequestSchema = z.object({
   name: z.string().min(1).optional(),
   /** 轮换密钥时传入明文（仅在本次响应中回显一次）。 */
@@ -142,13 +147,23 @@ export const WebhookUpdateRequestSchema = z.object({
 });
 export type WebhookUpdateRequest = z.infer<typeof WebhookUpdateRequestSchema>;
 
-/** 新建 / 轮换密钥后的响应体（唯一一次回显明文的时机）。 */
+/**
+ * 新建 Webhook 后的响应体。
+ *
+ * 明文密钥**只在新建的那一次响应里出现**；此后任何读取 / 更新接口
+ * 都只返回掩码视图（`hasSecret` + `maskedSecret`）。
+ */
 export const WebhookSecretResponseSchema = z.object({
   hook: WebhookViewSchema,
-  /** 明文密钥：仅在新建 / 轮换的那一次响应里出现。 */
   secret: z.string(),
 });
 export type WebhookSecretResponse = z.infer<typeof WebhookSecretResponseSchema>;
+
+/** 更新 Webhook 的响应体：**绝不**含明文密钥。 */
+export const WebhookUpdateResponseSchema = z.object({
+  hook: WebhookViewSchema,
+});
+export type WebhookUpdateResponse = z.infer<typeof WebhookUpdateResponseSchema>;
 
 /** Webhook 列表响应。 */
 export const WebhookListResponseSchema = z.object({
