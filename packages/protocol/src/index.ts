@@ -10,3 +10,5 @@ export * from './checkpoints.js';
 export * from './ssh.js';
 export * from './usage.js';
 export * from './knowledge.js';
+export * from './voice.js';
+export * from './feishuDocs.js';

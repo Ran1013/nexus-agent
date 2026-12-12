@@ -50,6 +50,8 @@ export const MessageViewSchema = z.object({
   checkpointId: z.string().optional(),
   /** V7：该消息在 log.jsonl 中的 seq（供精准 Fork 使用）。 */
   eventSeq: z.number().int().nonnegative().optional(),
+  /** V8：输入方式（voice = 语音转写）。 */
+  inputMode: z.enum(['text', 'voice']).optional(),
   timestamp: z.string(),
 });
 export type MessageView = z.infer<typeof MessageViewSchema>;

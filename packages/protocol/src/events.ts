@@ -7,6 +7,7 @@ import {
   PlanPhaseSchema,
 } from './permissions.js';
 import { AttachmentRefSchema, MessageOriginSchema } from './attachments.js';
+import { InputModeSchema } from './voice.js';
 import { SessionEnvironmentSchema } from './ssh.js';
 
 /** 日志行的公共字段。 */
@@ -139,6 +140,8 @@ export const UserMessageEventSchema = z.object({
   attachments: z.array(AttachmentRefSchema).default([]),
   /** V3：消息来源通道（如飞书）。 */
   origin: MessageOriginSchema.optional(),
+  /** V8：输入方式（voice = 语音转写写入）。 */
+  inputMode: InputModeSchema.optional(),
 });
 
 export const AssistantMessageEventSchema = z.object({

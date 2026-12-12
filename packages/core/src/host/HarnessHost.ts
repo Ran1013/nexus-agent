@@ -446,6 +446,7 @@ export class HarnessHost implements HostFacade {
       this.paths.attachmentsDir,
       this.paths.channelsDataDir,
       this.paths.knowledgeDir,
+      this.paths.feishuDocsDir,
     ]) {
       await fsp.mkdir(dir, { recursive: true });
     }

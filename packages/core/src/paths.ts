@@ -58,6 +58,8 @@ export interface NexusPaths {
   usageDir: string;
   /** V7：纯 TS 本地知识库目录（集合清单 + 倒排索引）。 */
   knowledgeDir: string;
+  /** V8：飞书文档互通缓存目录（导入的云端文档原件与提取文本）。 */
+  feishuDocsDir: string;
 }
 
 export function nexusPaths(stateRoot: string): NexusPaths {
@@ -94,6 +96,7 @@ export function nexusPaths(stateRoot: string): NexusPaths {
     checkpointsDir: path.join(stateRoot, 'checkpoints'),
     usageDir: path.join(stateRoot, 'usage'),
     knowledgeDir: path.join(stateRoot, 'knowledge'),
+    feishuDocsDir: path.join(stateRoot, 'channels', 'feishu-docs'),
   };
 }
 
