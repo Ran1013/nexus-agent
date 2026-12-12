@@ -218,6 +218,34 @@ describe('V7 M2：知识库索引与 BM25 检索', () => {
     expect(hit.hits.length).toBeGreaterThan(0);
   });
 
+  it('单目录文件数超过 2000 上限时截断扫描并记录告警', async () => {
+    const root = tempDir('nexus-v7-kb-limit-');
+    const store = new KnowledgeStore({ rootDir: root });
+    const dir = makeCollectionDir({ 'a.md': '首个文件。' });
+    // 造 2100 个小文件（超出 2000 上限）
+    for (let i = 0; i < 2100; i += 1) {
+      fs.writeFileSync(path.join(dir, `f${i}.md`), `内容 ${i}`);
+    }
+    const created = await store.create({ name: '超限', rootPath: dir });
+    expect(created.sync?.fileCount).toBeLessThanOrEqual(2000);
+    expect(created.collection.warnings.join('\n')).toContain('文件数超过上限');
+  });
+
+  it('集合根路径指向单个超大文件时同样被拦截并记录告警', async () => {
+    const root = tempDir('nexus-v7-kb-single-');
+    const store = new KnowledgeStore({ rootDir: root });
+    const dir = tempDir('nexus-v7-kb-single-src-');
+    const big = path.join(dir, 'big.md');
+    const handle = fs.openSync(big, 'w');
+    fs.writeSync(handle, Buffer.alloc(20 * 1024 * 1024 + 16, 0x61));
+    fs.closeSync(handle);
+
+    const created = await store.create({ name: '单文件超限', rootPath: big });
+    expect(created.sync?.fileCount).toBe(0);
+    expect(created.sync?.skipped).toBe(1);
+    expect(created.collection.warnings.join('\n')).toContain('MB 上限');
+  });
+
   it('集合 ID 非法时直接拒绝（防路径穿越）', async () => {
     const root = tempDir('nexus-v7-kb-id-');
     const store = new KnowledgeStore({ rootDir: root });

@@ -245,6 +245,28 @@ describe('V7 M1：会话分叉与 Markdown 导出', () => {
     expect(markdown).toContain('[REDACTED]');
   });
 
+  it('导出脱敏：工具调用参数里的密钥同样被屏蔽', async () => {
+    const { host, workspace } = await makeHost([
+      [
+        toolChunk('call_1', 'bash_tool', {
+          cmd: 'curl -H "Authorization: Bearer abcdefghijklmnop" https://api.example.com',
+          key: 'sk-abcdefghijklmnopqrstuvwx',
+          secret: 'nx1:aGVsbG8gd29ybGQ=',
+        }),
+        doneChunk(),
+      ],
+      [textChunk('执行完了'), doneChunk()],
+    ]);
+    const session = await host.createSession({ mode: 'build', workspacePath: workspace });
+    await host.runTurn(session.id, '跑个命令', 'user');
+
+    const markdown = await host.exportSessionMarkdown(session.id);
+    expect(markdown).not.toContain('sk-abcdefghijklmnopqrstuvwx');
+    expect(markdown).not.toContain('Bearer abcdefghijklmnop');
+    expect(markdown).not.toContain('nx1:aGVsbG8gd29ybGQ=');
+    expect(markdown).toContain('[REDACTED]');
+  });
+
   it('sanitizeExportText：PEM 私钥块整体屏蔽', () => {
     const pem = [
       '-----BEGIN RSA PRIVATE KEY-----',

@@ -21,6 +21,8 @@ import type {
   KnowledgeCollection,
   KnowledgeSearchResponse,
   KnowledgeSyncResult,
+  FeishuDocContent,
+  FeishuDocListResponse,
 } from '@nexus/protocol';
 
 export interface MemoryOverview {
@@ -108,6 +110,43 @@ export class NexusClient {
   /** V7：删除知识库集合。 */
   deleteKnowledge(id: string): Promise<{ ok: boolean }> {
     return this.request(`/api/kb/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+
+  /* --------------------------- V8 飞书云文档 --------------------------- */
+
+  /** V8：列出飞书云空间文件。 */
+  listFeishuDocs(
+    params: { folderToken?: string; pageToken?: string } = {},
+  ): Promise<FeishuDocListResponse> {
+    const search = new URLSearchParams();
+    if (params.folderToken) search.set('folderToken', params.folderToken);
+    if (params.pageToken) search.set('pageToken', params.pageToken);
+    const query = search.toString();
+    return this.request(`/api/feishu/docs${query ? `?${query}` : ''}`);
+  }
+
+  /** V8：读取飞书云文档正文。 */
+  readFeishuDoc(token: string): Promise<FeishuDocContent> {
+    return this.request(`/api/feishu/docs/${encodeURIComponent(token)}`);
+  }
+
+  /** V8：把飞书云文档导入为本地附件。 */
+  importFeishuDoc(token: string, name?: string): Promise<AttachmentRef> {
+    return this.request('/api/feishu/docs/import', {
+      method: 'POST',
+      body: JSON.stringify({ token, ...(name ? { name } : {}) }),
+    });
+  }
+
+  /** V8：把本地附件导出为飞书云文档。 */
+  exportFeishuDoc(
+    attachmentId: string,
+    title?: string,
+  ): Promise<{ documentId: string; url?: string }> {
+    return this.request('/api/feishu/docs/export', {
+      method: 'POST',
+      body: JSON.stringify({ attachmentId, ...(title ? { title } : {}) }),
+    });
   }
 
   /** V7：检索知识库。 */

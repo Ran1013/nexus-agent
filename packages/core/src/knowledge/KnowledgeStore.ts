@@ -443,6 +443,13 @@ export class KnowledgeStore {
       }
       const entries = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
       for (const entry of entries) {
+        // 集合文件数硬上限：一旦击穿立即停止本轮扫描（只记一次告警）
+        if (files.length >= KB_MAX_FILES_PER_COLLECTION) {
+          warnings.push(
+            `文件数超过上限 ${KB_MAX_FILES_PER_COLLECTION}，剩余文件已跳过：${rootPath}`,
+          );
+          break;
+        }
         if (IGNORED_NAMES.has(entry.name)) continue;
         const abs = path.join(dir, entry.name);
         const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
@@ -490,12 +497,20 @@ export class KnowledgeStore {
         warnings.push('符号链接指向集合根目录之外，已跳过');
       } else {
         const entryStats = await fsp.stat(real);
-        files.push({
-          relPath: path.basename(real),
-          absPath: real,
-          size: entryStats.size,
-          mtimeMs: entryStats.mtimeMs,
-        });
+        // 单文件入口同样受 20 MB 上限约束
+        if (entryStats.size > KB_MAX_FILE_BYTES) {
+          warnings.push(
+            `文件超过 ${Math.floor(KB_MAX_FILE_BYTES / 1024 / 1024)} MB 上限，已跳过：${path.basename(real)}`,
+          );
+          skipped += 1;
+        } else {
+          files.push({
+            relPath: path.basename(real),
+            absPath: real,
+            size: entryStats.size,
+            mtimeMs: entryStats.mtimeMs,
+          });
+        }
       }
     }
 

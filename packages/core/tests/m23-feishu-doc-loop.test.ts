@@ -25,7 +25,7 @@ async function makeHost(options: { withDocs?: boolean } = {}) {
   const api = new MockFeishuDocApi(
     options.withDocs === false
       ? []
-      : [{ token: 'd1', name: '季度复盘', type: 'docx', content: '云端正文内容' }],
+      : [{ token: 'doc-1', name: '季度复盘', type: 'docx', content: '云端正文内容' }],
   );
   const host = await HarnessHost.create({
     stateRoot,
@@ -57,7 +57,7 @@ describe('V8 M2：飞书云文档工具与命令', () => {
   it('Agent 自主调用 feishu_doc_list / feishu_doc_read 并拿到内容', async () => {
     const { host, workspace, provider } = await makeHost();
     provider.push([toolChunk('call_1', 'feishu_doc_list', {}), doneChunk()]);
-    provider.push([toolChunk('call_2', 'feishu_doc_read', { token: 'd1' }), doneChunk()]);
+    provider.push([toolChunk('call_2', 'feishu_doc_read', { token: 'doc-1' }), doneChunk()]);
     provider.push([textChunk('已读取。'), doneChunk()]);
 
     const session = await host.createSession({ mode: 'chat', workspacePath: workspace });
@@ -78,7 +78,7 @@ describe('V8 M2：飞书云文档工具与命令', () => {
 
   it('feishu_doc_import 把云端文档落成本地附件', async () => {
     const { host, workspace, provider } = await makeHost();
-    provider.push([toolChunk('call_1', 'feishu_doc_import', { token: 'd1' }), doneChunk()]);
+    provider.push([toolChunk('call_1', 'feishu_doc_import', { token: 'doc-1' }), doneChunk()]);
     provider.push([textChunk('已导入。'), doneChunk()]);
 
     const session = await host.createSession({ mode: 'chat', workspacePath: workspace });
@@ -102,14 +102,14 @@ describe('V8 M2：飞书云文档工具与命令', () => {
     const read = await command!.execute({
       session: { id: 's' } as never,
       host,
-      args: 'read d1',
+      args: 'read doc-1',
     });
     expect(read.message).toContain('云端正文内容');
 
     const imported = await command!.execute({
       session: { id: 's' } as never,
       host,
-      args: 'import d1',
+      args: 'import doc-1',
     });
     expect(imported.message).toContain('已导入为本地附件');
   });

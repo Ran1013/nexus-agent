@@ -135,7 +135,7 @@ export function exportSessionMarkdown(session: Session): string {
         lines.push('参数：');
         lines.push('');
         lines.push('```json');
-        lines.push(safeJson(call.args));
+        lines.push(sanitizeExportText(safeJson(call.args)));
         lines.push('```');
         lines.push('');
         if (result) {

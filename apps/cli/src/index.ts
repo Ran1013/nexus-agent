@@ -591,6 +591,62 @@ async function main(): Promise<void> {
       process.stdout.write(markdown);
     });
 
+  /* --------------------------- V8 飞书云文档 --------------------------- */
+
+  const feishu = program.command('feishu').description('飞书云文档互通');
+  feishu
+    .command('docs')
+    .description('列出飞书云空间文件')
+    .option('--folder <token>', '目标文件夹 token')
+    .action(async (options: { folder?: string }) => {
+      const client = await connect();
+      const listed = await client.listFeishuDocs(
+        options.folder ? { folderToken: options.folder } : {},
+      );
+      if (listed.files.length === 0) {
+        console.log(chalk.yellow('云空间里没有可访问的文件。'));
+        return;
+      }
+      for (const file of listed.files) {
+        console.log(
+          chalk.bold(file.name) +
+            ` | token=${file.token} | 类型=${file.type} | 大小=${file.size} 字节` +
+            ` | 更新=${file.updatedAt || '未知'}`,
+        );
+      }
+    });
+  feishu
+    .command('doc')
+    .description('读取飞书云文档正文')
+    .argument('<token>', '文件 token')
+    .action(async (token: string) => {
+      const client = await connect();
+      const content = await client.readFeishuDoc(token);
+      console.log(chalk.bold(`【${content.title}】（${content.chars} 字符）`));
+      console.log(content.text);
+    });
+  feishu
+    .command('import')
+    .description('把飞书云文档导入为本地附件')
+    .argument('<token>', '文件 token')
+    .option('--name <name>', '落地后的文件名')
+    .action(async (token: string, options: { name?: string }) => {
+      const client = await connect();
+      const ref = await client.importFeishuDoc(token, options.name);
+      console.log(chalk.green(`已导入为本地附件：${ref.name}（附件 id=${ref.id}）`));
+    });
+  feishu
+    .command('export')
+    .description('把本地附件导出为飞书云文档')
+    .argument('<attachmentId>', '本地附件 id')
+    .option('--title <title>', '云端文档标题')
+    .action(async (attachmentId: string, options: { title?: string }) => {
+      const client = await connect();
+      const result = await client.exportFeishuDoc(attachmentId, options.title);
+      console.log(chalk.green(`已导出为飞书云文档：${result.documentId}`));
+      if (result.url) console.log(chalk.dim(`  链接：${result.url}`));
+    });
+
   /* --------------------------- V7 离线知识库 --------------------------- */
 
   const kb = program.command('kb').description('离线本地知识库管理');

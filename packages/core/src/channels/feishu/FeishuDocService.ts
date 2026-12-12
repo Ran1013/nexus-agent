@@ -7,6 +7,7 @@ import {
 } from '@nexus/protocol';
 import { ValidationError } from '../../errors.js';
 import { extractDocument } from '../../attachments/DocumentExtractor.js';
+import { sanitizeExportText } from '../../session/SessionExporter.js';
 import type { AttachmentStore } from '../../attachments/AttachmentStore.js';
 import type { FeishuDocApi, FeishuDocListParams } from './FeishuDocApi.js';
 
@@ -25,6 +26,9 @@ export const FEISHU_DOC_MAX_BYTES = MAX_DOCUMENT_BYTES;
 
 /** 导出云文档时单次读取的文本窗口。 */
 const EXPORT_PAGE_LIMIT = 20_000;
+
+/** 飞书文件 token 白名单（严防路径穿越与注入）。 */
+const FEISHU_TOKEN_PATTERN = /^[A-Za-z0-9_-]{4,128}$/;
 
 export interface FeishuDocServiceOptions {
   /** 云文档访问接口（生产走 SDK 实现，测试走离线 Mock）。 */
@@ -65,11 +69,20 @@ export class FeishuDocService {
    *
    * 云文档（docx）直接取纯文本；普通文件下载二进制后经 V6 解析器提取文本。
    */
-  async read(token: string): Promise<FeishuDocContent> {
+  /** token 白名单校验（非法 token 直接拒绝）。 */
+  private assertValidToken(token: string): string {
     const trimmed = token.trim();
     if (!trimmed) {
       throw new ValidationError('缺少飞书文件 token');
     }
+    if (!FEISHU_TOKEN_PATTERN.test(trimmed)) {
+      throw new ValidationError(`非法飞书文件 token：${trimmed.slice(0, 40)}`);
+    }
+    return trimmed;
+  }
+
+  async read(token: string): Promise<FeishuDocContent> {
+    const trimmed = this.assertValidToken(token);
     try {
       const doc = await this.api.readDocText(trimmed);
       const text = doc.content ?? '';
@@ -97,10 +110,7 @@ export class FeishuDocService {
    * 把云端文档 / 文件导入为本地附件（原件 + 提取文本双写 0600）。
    */
   async importToken(token: string, name?: string): Promise<AttachmentRef> {
-    const trimmed = token.trim();
-    if (!trimmed) {
-      throw new ValidationError('缺少飞书文件 token');
-    }
+    const trimmed = this.assertValidToken(token);
     try {
       const doc = await this.api.readDocText(trimmed);
       const title = name?.trim() || doc.title || trimmed;
@@ -134,8 +144,9 @@ export class FeishuDocService {
   ): Promise<{ documentId: string; url?: string }> {
     const ref = await this.attachmentStore.get(attachmentId);
     const text = await this.readFullText(attachmentId);
+    // 导出到云端前一律脱敏：严禁把本地密钥同步到飞书
     const docTitle = title?.trim() || ref.name || 'Nexus 导出文档';
-    return this.api.createDoc(docTitle, text);
+    return this.api.createDoc(docTitle, sanitizeExportText(text));
   }
 
   /** 读取附件的完整提取文本（分页拼接）。 */
