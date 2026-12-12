@@ -158,7 +158,11 @@ export interface AppState {
   ) => Promise<void>;
   openSession: (sessionId: string) => Promise<void>;
   deleteSession: (sessionId: string) => Promise<void>;
-  submit: (content: string, attachmentIds?: string[]) => Promise<void>;
+  submit: (
+    content: string,
+    attachmentIds?: string[],
+    inputMode?: 'text' | 'voice',
+  ) => Promise<void>;
   stop: () => Promise<void>;
   respondApproval: (decision: 'allowed-once' | 'rejected', note?: string) => Promise<void>;
   respondQuestion: (answer: string | string[]) => Promise<void>;
@@ -612,14 +616,14 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
-    async submit(content, attachmentIds) {
+    async submit(content, attachmentIds, inputMode) {
       const sessionId = get().activeSessionId;
       if (!sessionId) {
         get().pushToast('error', '请先打开一个会话');
         return;
       }
       try {
-        await api.submit(sessionId, content, attachmentIds ?? []);
+        await api.submit(sessionId, content, attachmentIds ?? [], inputMode ?? 'text');
       } catch (err) {
         report(err);
       }

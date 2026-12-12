@@ -5,6 +5,7 @@ import { useAppStore } from '../store/appStore';
 import { cn } from '../lib/utils';
 import { api } from '../api';
 import { DocumentChip } from './DocumentChip';
+import { VoiceInputButton } from './VoiceInputButton';
 
 /** 单条消息最多携带的附件数量（图片 + 文档，与服务端一致）。 */
 const MAX_ATTACHMENTS = 4;
@@ -77,6 +78,8 @@ export function Composer() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [pending, setPending] = useState<PendingAttachment[]>([]);
   const [dragOver, setDragOver] = useState(false);
+  /** V8：输入方式（voice = 本条内容由语音转写写入）。 */
+  const [inputMode, setInputMode] = useState<'text' | 'voice'>('text');
 
   const running = view?.status === 'running';
 
@@ -131,7 +134,8 @@ export function Composer() {
       .filter((id): id is string => Boolean(id));
     setValue('');
     setPending([]);
-    void submit(content, attachmentIds);
+    setInputMode('text');
+    void submit(content, attachmentIds, inputMode);
   };
 
   /** 上传一张图片：先本地预览，再上传换取附件 id。 */
@@ -404,6 +408,12 @@ export function Composer() {
         </div>
       ) : null}
 
+      {inputMode === 'voice' && value.trim() ? (
+        <p className="mb-2 text-[11px]" style={{ color: 'var(--app-accent)' }}>
+          语音输入：内容来自语音转写，可继续编辑或直接发送。
+        </p>
+      ) : null}
+
       {pending.some((p) => p.error) ? (
         <p className="mb-2 text-[11px]" style={{ color: 'var(--app-danger)' }}>
           {pending.find((p) => p.error)?.error}
@@ -475,7 +485,11 @@ export function Composer() {
           }
           value={value}
           disabled={disabled}
-          onChange={(event) => setValue(event.target.value)}
+          onChange={(event) => {
+            setValue(event.target.value);
+            // 手动编辑即视为文本输入（语音标记只在纯语音来源时保留）
+            if (inputMode === 'voice') setInputMode('text');
+          }}
           onKeyDown={onKeyDown}
           onPaste={(event) => {
             // Ctrl/Cmd+V 粘贴截图
@@ -486,6 +500,28 @@ export function Composer() {
             if (!hasImage) return;
             event.preventDefault();
             pickImagesFromClipboard(items);
+          }}
+        />
+
+        <VoiceInputButton
+          disabled={disabled}
+          onText={(text) => {
+            setValue((prev) => (prev.trim() ? `${prev} ${text}` : text));
+            setInputMode('voice');
+            textareaRef.current?.focus();
+          }}
+          onError={(message) => {
+            setPending((prev) => [
+              ...prev,
+              {
+                previewUrl: '',
+                name: '语音输入',
+                mime: 'text/plain' as AttachmentRef['mime'],
+                kind: 'document',
+                uploading: false,
+                error: message,
+              },
+            ]);
           }}
         />
 

@@ -279,6 +279,7 @@ export function createApp(options: AppOptions): Hono {
     }
     await host.submit(session.id, body.content, {
       attachmentIds: body.attachmentIds,
+      inputMode: body.inputMode,
     });
     return c.json({ ok: true });
   });

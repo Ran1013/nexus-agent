@@ -101,6 +101,8 @@ export interface RunTurnOptions {
   attachments?: AttachmentRef[];
   /** V3：消息来源通道。 */
   origin?: MessageOrigin;
+  /** V8：输入方式（voice = 语音转写写入）。 */
+  inputMode?: 'text' | 'voice';
 }
 
 /** 非视觉模型下的友好拦截提示。 */
@@ -173,6 +175,7 @@ export class AgentLoop {
           source,
           attachments: options.attachments ?? [],
           origin: options.origin,
+          ...(options.inputMode === 'voice' ? { inputMode: 'voice' } : {}),
         });
       }
 

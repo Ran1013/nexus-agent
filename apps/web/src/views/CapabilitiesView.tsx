@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { BookOpen, Box, Plug, PlugZap, Plus, RefreshCw, Server, Sparkles, X } from 'lucide-react';
+import { BookOpen, Box, FileText, Plug, PlugZap, Plus, RefreshCw, Server, Sparkles, X } from 'lucide-react';
 import type { McpServerConfig, ProviderView } from '@nexus/protocol';
 import { inferModelVision } from '@nexus/protocol';
 import {
@@ -11,8 +11,9 @@ import {
 } from '../store/appStore';
 import { Button, EmptyState, Field, Panel } from '../components/ui';
 import { KnowledgePanel } from '../components/KnowledgePanel';
+import { FeishuDocsPanel } from '../components/FeishuDocsPanel';
 
-type TabKey = 'models' | 'skills' | 'mcp' | 'knowledge';
+type TabKey = 'models' | 'skills' | 'mcp' | 'knowledge' | 'feishu';
 
 function ProviderCard({ provider }: { provider: ProviderView }) {
   const testModel = useAppStore((s) => s.testModel);
@@ -274,6 +275,7 @@ export function CapabilitiesView() {
     { key: 'skills', label: '技能', icon: Sparkles, count: skills.length },
     { key: 'mcp', label: 'MCP', icon: Plug, count: mcpServers.length },
     { key: 'knowledge', label: '知识库', icon: BookOpen },
+    { key: 'feishu', label: '飞书文档', icon: FileText },
   ];
 
   return (
@@ -390,6 +392,12 @@ export function CapabilitiesView() {
         {tab === 'knowledge' ? (
           <Panel title="离线知识库（纯 TS BM25）">
             <KnowledgePanel />
+          </Panel>
+        ) : null}
+
+        {tab === 'feishu' ? (
+          <Panel title="飞书云文档互通">
+            <FeishuDocsPanel />
           </Panel>
         ) : null}
 

@@ -183,6 +183,7 @@ export function projectSessionView(
         source: e.source,
         attachments: e.attachments ?? [],
         origin: e.origin,
+        ...(e.inputMode ? { inputMode: e.inputMode } : {}),
         eventSeq: e.seq,
         timestamp: e.timestamp,
       });

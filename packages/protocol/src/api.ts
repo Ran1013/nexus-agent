@@ -145,6 +145,8 @@ export const SubmitRequestSchema = z
   .object({
     content: z.string().default(''),
     attachmentIds: z.array(z.string()).default([]),
+    /** V8：输入方式（voice = 语音转写写入输入框）。 */
+    inputMode: z.enum(['text', 'voice']).default('text'),
   })
   .refine(
     (v) => v.content.trim().length > 0 || v.attachmentIds.length > 0,

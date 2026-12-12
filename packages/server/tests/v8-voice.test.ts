@@ -204,6 +204,39 @@ describe('V8 服务端：语音代理 API', () => {
     }
   });
 
+  it('submit 带 inputMode=voice 时会话消息带上语音标记', async () => {
+    const ctx = await startVoiceDaemon();
+    try {
+      const created = (await (
+        await fetch(`${ctx.base}/api/sessions`, {
+          method: 'POST',
+          headers: ctx.auth,
+          body: JSON.stringify({ mode: 'chat', title: '语音会话' }),
+        })
+      ).json()) as { sessionId: string };
+
+      const submitted = await fetch(
+        `${ctx.base}/api/sessions/${created.sessionId}/submit`,
+        {
+          method: 'POST',
+          headers: ctx.auth,
+          body: JSON.stringify({ content: '今天天气不错', attachmentIds: [], inputMode: 'voice' }),
+        },
+      );
+      expect(submitted.status).toBe(200);
+
+      await new Promise((r) => setTimeout(r, 800));
+      const view = (await (
+        await fetch(`${ctx.base}/api/sessions/${created.sessionId}`, { headers: ctx.auth })
+      ).json()) as { messages: { role: string; inputMode?: string }[] };
+      const userMessage = view.messages.find((m) => m.role === 'user');
+      expect(userMessage?.content).toBe('今天天气不错');
+      expect(userMessage?.inputMode).toBe('voice');
+    } finally {
+      await ctx.daemon.close();
+    }
+  });
+
   it('speak：文本为空或超长时返回 400', async () => {
     const ctx = await startVoiceDaemon();
     try {

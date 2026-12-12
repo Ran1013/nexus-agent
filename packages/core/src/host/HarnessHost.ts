@@ -142,6 +142,8 @@ export interface QueuedInput {
   content: string;
   attachments: AttachmentRef[];
   origin?: MessageOrigin;
+  /** V8：输入方式（voice = 语音转写写入）。 */
+  inputMode?: 'text' | 'voice';
 }
 
 /**
@@ -1034,7 +1036,7 @@ export class HarnessHost implements HostFacade {
   async submit(
     sessionId: string,
     content: string,
-    options: { attachmentIds?: string[]; origin?: MessageOrigin } = {},
+    options: { attachmentIds?: string[]; origin?: MessageOrigin; inputMode?: 'text' | 'voice' } = {},
   ): Promise<void> {
     const runtime = this.runtimes.get(sessionId);
     if (!runtime) throw new Error(`会话不存在：${sessionId}`);
@@ -1055,7 +1057,12 @@ export class HarnessHost implements HostFacade {
     }
 
     const attachments = await this.resolveAttachments(options.attachmentIds ?? []);
-    runtime.queue.push({ content, attachments, origin: options.origin });
+    runtime.queue.push({
+      content,
+      attachments,
+      origin: options.origin,
+      ...(options.inputMode === 'voice' ? { inputMode: 'voice' } : {}),
+    });
     void this.drain(runtime);
   }
 
@@ -1105,6 +1112,7 @@ export class HarnessHost implements HostFacade {
             source: 'user',
             attachments: input.attachments,
             origin: input.origin,
+            ...(input.inputMode === 'voice' ? { inputMode: 'voice' } : {}),
           });
           await session.append({
             type: 'assistant/message',
@@ -1126,11 +1134,13 @@ export class HarnessHost implements HostFacade {
             source: 'user',
             attachments: input.attachments,
             origin: input.origin,
+            ...(input.inputMode === 'voice' ? { inputMode: 'voice' } : {}),
           });
           await this.runTurn(session.id, result.transformedPrompt, 'user', {
             recordUserMessage: false,
             attachments: input.attachments,
             origin: input.origin,
+            inputMode: input.inputMode,
           });
           return;
         }
@@ -1146,6 +1156,7 @@ export class HarnessHost implements HostFacade {
     await this.runTurn(runtime.session.id, input.content, 'user', {
       attachments: input.attachments,
       origin: input.origin,
+      inputMode: input.inputMode,
     });
   }
 
@@ -1158,6 +1169,8 @@ export class HarnessHost implements HostFacade {
       recordUserMessage?: boolean;
       attachments?: AttachmentRef[];
       origin?: MessageOrigin;
+      /** V8：输入方式（voice = 语音转写写入）。 */
+      inputMode?: 'text' | 'voice';
     } = {},
   ): Promise<void> {
     const runtime = this.runtimes.get(sessionId);
@@ -1171,6 +1184,7 @@ export class HarnessHost implements HostFacade {
         source,
         attachments: options.attachments ?? [],
         origin: options.origin,
+        ...(options.inputMode === 'voice' ? { inputMode: 'voice' } : {}),
       });
       await session.append({
         type: 'assistant/message',

@@ -1,5 +1,5 @@
 import type { AttachmentRef, MessageView } from '@nexus/protocol';
-import { Bot, Camera, Clock, GitBranch, Send, User } from 'lucide-react';
+import { Bot, Camera, Clock, GitBranch, Mic, Send, User, Volume2, VolumeX } from 'lucide-react';
 import { useState } from 'react';
 import { formatClock } from '../lib/utils';
 import { Markdown } from './Markdown';
@@ -8,6 +8,7 @@ import { ToolStepsCard } from './ToolStepsCard';
 import { AttachmentImage, ImagePreview } from './AttachmentImage';
 import { DocumentChip } from './DocumentChip';
 import { AttachmentPreviewModal } from './AttachmentPreviewModal';
+import { speakText, stopSpeaking } from '../lib/voice';
 
 const ROLE_META: Record<MessageView['role'], { label: string; icon: typeof User }> = {
   user: { label: '你', icon: User },
@@ -30,6 +31,9 @@ export function MessageItem({
   const isUser = message.role === 'user';
   const [preview, setPreview] = useState<{ url: string; name: string } | null>(null);
   const [docPreview, setDocPreview] = useState<AttachmentRef | null>(null);
+  /** V8：朗读状态（助手消息）。 */
+  const [speaking, setSpeaking] = useState(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
   const attachments = message.attachments ?? [];
   // 历史 V3 附件没有 kind 字段，一律按图片处理（100% 兼容）
   const imageAttachments = attachments.filter((a) => (a.kind ?? 'image') !== 'document');
@@ -54,6 +58,16 @@ export function MessageItem({
           {message.source && message.source !== 'user' ? (
             <span className="chip">{message.source}</span>
           ) : null}
+          {message.inputMode === 'voice' ? (
+            <span
+              className="chip inline-flex items-center gap-1"
+              style={{ color: 'var(--app-accent)' }}
+              title="这条消息由语音转写写入"
+            >
+              <Mic size={9} />
+              语音
+            </span>
+          ) : null}
           {message.origin?.channel === 'feishu' ? (
             <span
               className="chip inline-flex items-center gap-1"
@@ -74,6 +88,29 @@ export function MessageItem({
             >
               <GitBranch size={9} />
               从此分支
+            </button>
+          ) : null}
+          {!isUser && message.content ? (
+            <button
+              type="button"
+              className="chip inline-flex items-center gap-1"
+              style={{ color: 'var(--app-accent)' }}
+              title={speaking ? '停止朗读' : '朗读这条回复'}
+              onClick={() => {
+                if (speaking) {
+                  stopSpeaking();
+                  setSpeaking(false);
+                  return;
+                }
+                setSpeaking(true);
+                setVoiceError(null);
+                void speakText(message.content)
+                  .catch((err: Error) => setVoiceError(err.message))
+                  .finally(() => setSpeaking(false));
+              }}
+            >
+              {speaking ? <VolumeX size={9} /> : <Volume2 size={9} />}
+              {speaking ? '停止' : '朗读'}
             </button>
           ) : null}
           {message.checkpointId && onRollback ? (
@@ -120,6 +157,11 @@ export function MessageItem({
             <Markdown content={message.content} />
           ) : attachments.length === 0 ? (
             <p className="text-xs muted">（无文本输出）</p>
+          ) : null}
+          {voiceError ? (
+            <p className="mt-1 text-[11px]" style={{ color: 'var(--app-danger)' }}>
+              {voiceError}
+            </p>
           ) : null}
           <ReasoningBlock reasoning={message.reasoning ?? ''} />
           <ToolStepsCard steps={message.toolSteps} />

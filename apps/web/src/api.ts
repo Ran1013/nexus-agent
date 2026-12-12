@@ -30,6 +30,8 @@ import type {
   KnowledgeCollection,
   KnowledgeSearchResponse,
   KnowledgeSyncResult,
+  FeishuDocListResponse,
+  FeishuDocContent,
 } from '@nexus/protocol';
 
 export interface MemoryOverview {
@@ -158,6 +160,20 @@ async function requestBlob(path: string): Promise<Blob> {
   return await res.blob();
 }
 
+/** 带 Bearer 鉴权的二进制 POST 请求（语音合成等场景）。 */
+async function requestBlobPost(path: string, body: unknown): Promise<Blob> {
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => '');
+    throw new ApiError(detail.slice(0, 300) || `请求失败：HTTP ${res.status}`, res.status);
+  }
+  return await res.blob();
+}
+
 export interface CronCreateBody {
   name: string;
   cronExpr: string;
@@ -177,10 +193,15 @@ export const api = {
   getSession: (sessionId: string) => request<SessionView>(`/api/sessions/${encodeURIComponent(sessionId)}`),
   deleteSession: (sessionId: string) =>
     request<void>(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }),
-  submit: (sessionId: string, content: string, attachmentIds: string[] = []) =>
+  submit: (
+    sessionId: string,
+    content: string,
+    attachmentIds: string[] = [],
+    inputMode: 'text' | 'voice' = 'text',
+  ) =>
     request<void>(`/api/sessions/${encodeURIComponent(sessionId)}/submit`, {
       method: 'POST',
-      body: JSON.stringify({ content, attachmentIds }),
+      body: JSON.stringify({ content, attachmentIds, inputMode }),
     }),
   stop: (sessionId: string) =>
     request<void>(`/api/sessions/${encodeURIComponent(sessionId)}/stop`, { method: 'POST' }),
@@ -495,6 +516,53 @@ export const api = {
     request<{ ok: boolean; botName?: string; error?: string }>('/api/channels/feishu/test', {
       method: 'POST',
       body: JSON.stringify({}),
+    }),
+
+  /* ------------------------- V8：语音代理 ------------------------- */
+
+  /** V8：语音转写（base64 音频 → 文本）。 */
+  transcribeVoice: (body: {
+    base64: string;
+    mime?: string;
+    filename?: string;
+    lang?: string;
+  }) =>
+    request<{ text: string; providerId: string; model: string }>('/api/voice/transcribe', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  /** V8：语音合成（返回音频 Blob）。 */
+  speakVoice: (body: { text: string; voice?: string; rate?: number }) =>
+    requestBlobPost('/api/voice/speak', body),
+
+  /* ------------------------- V8：飞书云文档 ------------------------- */
+
+  /** V8：列出飞书云空间文件。 */
+  listFeishuDocs: (params: { folderToken?: string; pageToken?: string } = {}) => {
+    const search = new URLSearchParams();
+    if (params.folderToken) search.set('folderToken', params.folderToken);
+    if (params.pageToken) search.set('pageToken', params.pageToken);
+    const query = search.toString();
+    return request<FeishuDocListResponse>(`/api/feishu/docs${query ? `?${query}` : ''}`);
+  },
+
+  /** V8：读取飞书云文档正文。 */
+  readFeishuDoc: (token: string) =>
+    request<FeishuDocContent>(`/api/feishu/docs/${encodeURIComponent(token)}`),
+
+  /** V8：把飞书云文档导入为本地附件。 */
+  importFeishuDoc: (token: string, name?: string) =>
+    request<AttachmentRef>('/api/feishu/docs/import', {
+      method: 'POST',
+      body: JSON.stringify({ token, ...(name ? { name } : {}) }),
+    }),
+
+  /** V8：把本地附件导出为飞书云文档。 */
+  exportFeishuDoc: (attachmentId: string, title?: string) =>
+    request<{ documentId: string; url?: string }>('/api/feishu/docs/export', {
+      method: 'POST',
+      body: JSON.stringify({ attachmentId, ...(title ? { title } : {}) }),
     }),
 };
 

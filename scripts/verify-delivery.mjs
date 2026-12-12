@@ -2901,6 +2901,316 @@ fs.rmSync(v7Outside, { recursive: true, force: true });
 
 
 
+
+// ============================================================
+// V8：语音服务 + 飞书云文档 + 飞书聊天收文档 全链路自检
+// ============================================================
+{
+  const core = await import('../packages/core/dist/index.js');
+  const {
+    VoiceService,
+    FeishuDocService,
+    MockFeishuDocApi,
+    AttachmentStore,
+    HarnessHost,
+    MockFeishuTransport,
+    exportSessionMarkdown,
+  } = core;
+
+  /* ---------- V8-1：会话 Markdown 导出（工具参数里的密钥必须脱敏） ---------- */
+  {
+    const v8State = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v8-export-'));
+    const v8Workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v8-export-ws-'));
+    const v8Host = await HarnessHost.create({
+      stateRoot: v8State,
+      workspaceRoot: v8Workspace,
+      providerFactory: () => ({
+        id: 'export-verify',
+        async *streamChat() {
+          yield { type: 'done', stopReason: 'stop' };
+        },
+      }),
+    });
+    const v8Session = await v8Host.createSession({ mode: 'chat', title: '导出脱敏' });
+    await v8Session.append({
+      type: 'assistant/message',
+      content: '调用工具',
+      toolCalls: [
+        {
+          id: 'call-1',
+          name: 'bash',
+          args: { cmd: 'curl -H "Authorization: Bearer sk-export-secret-123456789"' },
+        },
+      ],
+    });
+    await v8Session.append({
+      type: 'tool/result',
+      turnId: 'turn-1',
+      stepId: 'step-1',
+      callId: 'call-1',
+      name: 'bash',
+      content: 'ok',
+      isError: false,
+    });
+    const markdown = exportSessionMarkdown(v8Session);
+    check(
+      'V8 会话 Markdown 导出：工具参数里的密钥被脱敏',
+      !markdown.includes('sk-export-secret-123456789') && markdown.includes('[REDACTED]'),
+      `命中明文=${markdown.includes('sk-export-secret-123456789')}`,
+    );
+    fs.rmSync(v8State, { recursive: true, force: true });
+    fs.rmSync(v8Workspace, { recursive: true, force: true });
+  }
+
+  /* ---------- V8-2：飞书云文档（列表 / 读取 / 导入 / 导出脱敏 / 非法 token / 伪装文件） ---------- */
+  {
+    const v8DocState = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v8-doc-'));
+    const v8Store = new AttachmentStore({ rootDir: path.join(v8DocState, 'attachments') });
+    const v8Api = new MockFeishuDocApi([
+      { token: 'doc-token-1', name: '季度复盘', type: 'docx', content: '云端正文内容' },
+      { token: 'fake-token', name: 'fake.pdf', type: 'file', buffer: Buffer.from('我其实不是 PDF') },
+    ]);
+    const v8Docs = new FeishuDocService({ api: v8Api, attachmentStore: v8Store });
+
+    const listed = await v8Docs.list();
+    check(
+      'V8 飞书云文档列表可用（token / 名称 / 类型）',
+      listed.files.length === 2 && listed.files[0]?.token === 'doc-token-1',
+      `文件数=${listed.files.length}`,
+    );
+
+    const read = await v8Docs.read('doc-token-1');
+    check(
+      'V8 飞书云文档正文可读（纯文本）',
+      read.text.includes('云端正文内容'),
+      `chars=${read.chars}`,
+    );
+
+    const imported = await v8Docs.importToken('doc-token-1');
+    check(
+      'V8 飞书云文档导入为本地附件（kind=document）',
+      imported.kind === 'document' && /^att_\d{6}_[a-f0-9]{12}$/.test(imported.id),
+      `id=${imported.id}`,
+    );
+
+    // 导出脱敏：本地附件里含密钥时，云文档正文必须是脱敏后的内容
+    const secretRaw = Buffer.from('# 复盘\n\nsk-export-secret-123456789', 'utf8');
+    const secretRef = await v8Store.save({ raw: secretRaw, name: 'secret.md' });
+    const exported = await v8Docs.exportAttachment(secretRef.id, '脱敏导出');
+    const exportedContent = v8Api.createdDocs[v8Api.createdDocs.length - 1]?.content ?? '';
+    check(
+      'V8 飞书云文档导出正文已脱敏（本地密钥绝不进云端）',
+      Boolean(exported.documentId) &&
+        !exportedContent.includes('sk-export-secret-123456789') &&
+        exportedContent.includes('[REDACTED]'),
+      `命中明文=${exportedContent.includes('sk-export-secret-123456789')}`,
+    );
+
+    let illegalTokenRejected = false;
+    try {
+      await v8Docs.read('../etc/passwd');
+    } catch {
+      illegalTokenRejected = true;
+    }
+    check('V8 非法飞书 token 被拦截（防路径穿越与注入）', illegalTokenRejected);
+
+    let fakeRejected = false;
+    try {
+      await v8Docs.read('fake-token');
+    } catch {
+      fakeRejected = true;
+    }
+    check('V8 伪装文件（改扩展名的二进制）被拦截', fakeRejected);
+
+    fs.rmSync(v8DocState, { recursive: true, force: true });
+  }
+
+  /* ---------- V8-3：飞书聊天入站 file 消息 → V6 解析 → 自动附带到会话 ---------- */
+  {
+    const v8ChatState = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v8-chat-'));
+    const v8ChatWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v8-chat-ws-'));
+    const v8Transport = new MockFeishuTransport();
+    const v8Host = await HarnessHost.create({
+      stateRoot: v8ChatState,
+      workspaceRoot: v8ChatWorkspace,
+      providerFactory: () => ({
+        id: 'chat-verify',
+        async *streamChat() {
+          yield { type: 'text', text: '已收到文档' };
+          yield { type: 'done', stopReason: 'stop' };
+        },
+      }),
+      feishuTransportFactory: () => v8Transport,
+    });
+    v8Host.config.writeSettings({
+      defaultProviderId: 'chat-verify',
+      defaultModelId: 'chat-verify',
+      defaultPermissionPreset: 'danger-full-access',
+      defaultMaxRounds: 3,
+    });
+    v8Host.config.writeChannelsConfig({
+      enabled: true,
+      domain: 'feishu',
+      appId: 'cli_verify',
+      appSecret: 'feishu-secret-5678',
+      allowedOpenIds: ['ou_allowed_verify'],
+      defaultWorkspacePath: null,
+      notifyChatId: null,
+      pushCronResults: true,
+      pushGoalUpdates: true,
+    });
+    const v8Adapter = v8Host.plugins.getChannels().find((c) => c.id === 'feishu');
+    await v8Adapter?.start?.();
+    v8Transport.files.set('file_key_1', {
+      buffer: Buffer.from('# 季度复盘\n\n营收增长 12%', 'utf8'),
+    });
+    await v8Transport.emitMessage({
+      messageId: 'om_v8_file',
+      openId: 'ou_allowed_verify',
+      msgType: 'file',
+      fileKey: 'file_key_1',
+      fileName: '季度复盘.md',
+    });
+    let v8AttachmentOk = false;
+    for (let i = 0; i < 40 && !v8AttachmentOk; i += 1) {
+      await new Promise((r) => setTimeout(r, 50));
+      const v8SessionId = v8Host.listSessions()[0]?.sessionId;
+      const v8Messages = v8SessionId
+        ? v8Host.getSession(v8SessionId)?.view().messages ?? []
+        : [];
+      v8AttachmentOk = v8Messages.some(
+        (m) => m.role === 'user' && (m.attachments ?? []).length > 0,
+      );
+    }
+    const v8SessionId = v8Host.listSessions()[0]?.sessionId;
+    const v8UserMessage = v8SessionId
+      ? v8Host
+          .getSession(v8SessionId)
+          ?.view()
+          .messages.find((m) => m.role === 'user' && (m.attachments ?? []).length > 0)
+      : undefined;
+    check(
+      'V8 飞书聊天 file 消息经 V6 解析落为附件并送入会话',
+      v8AttachmentOk &&
+        v8UserMessage?.attachments?.[0]?.name === '季度复盘.md' &&
+        String(v8UserMessage?.content ?? '').includes('用户通过飞书发送了文档'),
+      `附件=${v8UserMessage?.attachments?.[0]?.name ?? '无'}`,
+    );
+    await v8Adapter?.stop?.();
+    fs.rmSync(v8ChatState, { recursive: true, force: true });
+    fs.rmSync(v8ChatWorkspace, { recursive: true, force: true });
+  }
+
+  /* ---------- V8-4：VoiceService 离线 Mock 转写与合成 ---------- */
+  {
+    const voiceCalls = [];
+    const voiceService = new VoiceService({
+      getSettings: () => ({
+        voice: {
+          enabled: true,
+          pitch: 1,
+          voiceName: null,
+          sttProviderId: null,
+          sttModel: 'whisper-1',
+          ttsProviderId: null,
+          ttsModel: 'tts-1',
+          ttsVoice: 'alloy',
+          fallbackBrowserSpeech: true,
+        },
+      }),
+      getProviders: () => [
+        {
+          id: 'voice-verify',
+          name: 'Voice Verify',
+          protocol: 'openai',
+          baseUrl: 'https://voice.example.com/v1',
+          apiKey: 'sk-voice-verify-123456',
+          models: [{ id: 'whisper-1' }],
+          enabled: true,
+          headers: {},
+        },
+      ],
+      fetchImpl: async (url, init) => {
+        voiceCalls.push({ url: String(url), init });
+        if (String(url).includes('/audio/transcriptions')) {
+          return new Response(JSON.stringify({ text: '今天天气不错' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(new Uint8Array([1, 2, 3, 4]), {
+          status: 200,
+          headers: { 'Content-Type': 'audio/mpeg' },
+        });
+      },
+    });
+
+    const transcribed = await voiceService.transcribe({
+      audio: Buffer.from('fake-audio'),
+      mime: 'audio/webm',
+      filename: 'clip.webm',
+    });
+    const synthesized = await voiceService.synthesize({ text: '你好世界' });
+    check(
+      'V8 VoiceService 离线 Mock 转写与合成均可用',
+      transcribed.text === '今天天气不错' &&
+        transcribed.model === 'whisper-1' &&
+        synthesized.audio.length === 4 &&
+        synthesized.contentType === 'audio/mpeg',
+      `转写=${transcribed.text} 合成字节=${synthesized.audio.length}`,
+    );
+    check(
+      'V8 VoiceService 只调用 OpenAI 兼容的 audio 接口',
+      voiceCalls[0]?.url === 'https://voice.example.com/v1/audio/transcriptions' &&
+        voiceCalls[1]?.url === 'https://voice.example.com/v1/audio/speech',
+      `首个=${voiceCalls[0]?.url ?? '无'}`,
+    );
+
+    let unconfigured = false;
+    const bareService = new VoiceService({
+      getSettings: () => ({}),
+      getProviders: () => [],
+    });
+    try {
+      await bareService.transcribe({ audio: Buffer.from('x') });
+    } catch {
+      unconfigured = true;
+    }
+    check('V8 未配置 STT 时给出明确错误（前端可回退浏览器语音）', unconfigured);
+  }
+
+  /* ---------- V8-5：CLI feishu 命令存在且 --help 可用 ---------- */
+  {
+    const cliV8Entry = path.join(root, 'apps', 'cli', 'dist', 'index.js');
+    const cliV8State = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v8-cli-'));
+    const runCliV8 = (args) =>
+      new Promise((resolve) => {
+        execFile(
+          process.execPath,
+          [cliV8Entry, '--state-root', cliV8State, ...args],
+          { env: { ...process.env, NEXUS_HOME: cliV8State }, timeout: 60_000 },
+          (err, stdout, stderr) => {
+            resolve({
+              code: err && typeof err.code === 'number' ? err.code : 0,
+              stdout: String(stdout),
+              stderr: String(stderr),
+            });
+          },
+        );
+      });
+    const help = await runCliV8(['feishu', '--help']);
+    check(
+      'V8 CLI feishu 命令组与子命令存在（--help 可用）',
+      help.code === 0 &&
+        help.stdout.includes('docs') &&
+        help.stdout.includes('import') &&
+        help.stdout.includes('export'),
+      `code=${help.code}`,
+    );
+    fs.rmSync(cliV8State, { recursive: true, force: true });
+  }
+}
+
 // 5. 停止守护进程
 child.kill('SIGTERM');
 await new Promise((r) => setTimeout(r, 500));

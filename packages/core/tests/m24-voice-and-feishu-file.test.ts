@@ -259,6 +259,37 @@ async function waitFor(predicate: () => boolean, timeoutMs = 8000): Promise<void
   }
 }
 
+describe('V8 M5：语音输入标记贯通', () => {
+  it('submit 带 inputMode=voice 时，用户消息视图带上语音标记', async () => {
+    const { host } = await makeHost();
+    const session = await host.createSession({ mode: 'chat', title: '语音会话' });
+    await host.submit(session.id, '今天天气不错', { inputMode: 'voice' });
+    await waitFor(() =>
+      host.getSession(session.id)!.view().messages.some((m) => m.role === 'user'),
+    );
+    const userMessage = host
+      .getSession(session.id)!
+      .view()
+      .messages.find((m) => m.role === 'user');
+    expect(userMessage?.content).toBe('今天天气不错');
+    expect(userMessage?.inputMode).toBe('voice');
+  });
+
+  it('普通文本输入不带语音标记', async () => {
+    const { host } = await makeHost();
+    const session = await host.createSession({ mode: 'chat', title: '文本会话' });
+    await host.submit(session.id, '手打的文字');
+    await waitFor(() =>
+      host.getSession(session.id)!.view().messages.some((m) => m.role === 'user'),
+    );
+    const userMessage = host
+      .getSession(session.id)!
+      .view()
+      .messages.find((m) => m.role === 'user');
+    expect(userMessage?.inputMode).toBeUndefined();
+  });
+});
+
 describe('V8 M4：飞书聊天直收文档', () => {
   it('file 消息：下载 → V6 魔数校验 → 落附件 → 随提示文本提交会话', async () => {
     const { host, transport } = await makeHost();
