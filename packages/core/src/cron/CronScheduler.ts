@@ -16,7 +16,8 @@ export interface CronSchedulerOptions {
 export type CronTaskInput = Partial<CronTask> &
   Pick<CronTask, 'name' | 'cronExpr' | 'prompt'>;
 
-export interface CronRunRecord {
+/** 内存态的最近运行摘要（持久化历史见 `CronRunStore`）。 */
+export interface CronRunHistoryEntry {
   taskId: string;
   startedAt: string;
   durationMs: number;
@@ -31,7 +32,7 @@ export interface CronRunRecord {
 export class CronScheduler {
   private readonly options: CronSchedulerOptions;
   private timer: NodeJS.Timeout | null = null;
-  private readonly history: CronRunRecord[] = [];
+  private readonly history: CronRunHistoryEntry[] = [];
   private running = false;
 
   constructor(options: CronSchedulerOptions) {
@@ -74,6 +75,9 @@ export class CronScheduler {
       lastStatus: existing?.lastStatus ?? null,
       lastDurationMs: existing?.lastDurationMs ?? null,
       lastMessage: existing?.lastMessage ?? null,
+      maxRetries: task.maxRetries ?? existing?.maxRetries ?? 0,
+      retryDelayMs: task.retryDelayMs ?? existing?.retryDelayMs ?? 5000,
+      delivery: task.delivery ?? existing?.delivery ?? { mode: 'none' },
     };
     // 校验 Cron 表达式
     this.nextRun(next.cronExpr);
@@ -150,7 +154,7 @@ export class CronScheduler {
     });
   }
 
-  getHistory(): CronRunRecord[] {
+  getHistory(): CronRunHistoryEntry[] {
     return [...this.history];
   }
 }

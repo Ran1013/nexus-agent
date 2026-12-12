@@ -131,6 +131,30 @@ export const ContextCompactedEventSchema = z.object({
   replacedMessages: z.number().int().default(0),
 });
 
+/**
+ * V10：手动 / 按需触发的上下文压缩事件。
+ *
+ * 与 `context/compacted`（模型摘要式压缩）并列：
+ * 本事件由纯 TS 本地压缩器写入，记录压缩前后的 Token 估算与摘要预览，
+ * 用于上下文水位可观测与前端提示。
+ */
+export const SessionCompactedEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('session/compacted'),
+  /** 压缩前的估算 Token。 */
+  beforeTokens: z.number().int().nonnegative().default(0),
+  /** 压缩后的估算 Token。 */
+  afterTokens: z.number().int().nonnegative().default(0),
+  /** 节省的 Token。 */
+  savedTokens: z.number().int().nonnegative().default(0),
+  /** 结构化摘要正文（保留，用于重建压缩后的上下文）。 */
+  summary: z.string().default(''),
+  /** 摘要预览（截断至 500 字符）。 */
+  summaryPreview: z.string().default(''),
+  /** 被压缩掉的轮次条数。 */
+  replacedMessages: z.number().int().nonnegative().default(0),
+});
+
 export const UserMessageEventSchema = z.object({
   ...eventBase,
   type: z.literal('user/message'),
@@ -318,6 +342,7 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   TurnEndEventSchema,
   SystemSnapshotEventSchema,
   ContextCompactedEventSchema,
+  SessionCompactedEventSchema,
   UserMessageEventSchema,
   AssistantMessageEventSchema,
   ToolCallEventSchema,
@@ -416,6 +441,16 @@ export const RuntimeStreamEventSchema = z.discriminatedUnion('type', [
     message: z.string().default(''),
     byteLength: z.number().int().optional(),
     limitBytes: z.number().int().optional(),
+  }),
+  z.object({
+    type: z.literal('runtime/context-usage'),
+    sessionId: z.string(),
+    estimatedTokens: z.number().int().nonnegative(),
+    contextWindow: z.number().int().positive(),
+    utilization: z.number().nonnegative(),
+    warningLevel: z.enum(['ok', 'high', 'critical']),
+    messageCount: z.number().int().nonnegative(),
+    compactedCount: z.number().int().nonnegative(),
   }),
   z.object({
     type: z.literal('runtime/budget-warning'),

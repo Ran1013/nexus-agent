@@ -64,6 +64,10 @@ export interface NexusPaths {
   browserFile: string;
   /** V9：隔离浏览器实例的用户数据目录（受 PathFence 保护）。 */
   browserProfileDir: string;
+  /** V10：Cron 运行历史目录（<stateRoot>/cron/runs，受 PathFence 保护）。 */
+  cronRunsDir: string;
+  /** V10：入站 Webhook 定义文件（密钥以 nx1: 密文落盘，受 PathFence 保护）。 */
+  webhooksFile: string;
 }
 
 export function nexusPaths(stateRoot: string): NexusPaths {
@@ -104,6 +108,9 @@ export function nexusPaths(stateRoot: string): NexusPaths {
     // V9：浏览器配置与隔离实例的用户数据目录（均受 PathFence 保护）
     browserFile: path.join(stateRoot, 'browser.json'),
     browserProfileDir: path.join(stateRoot, 'browser-profile'),
+    // V10：Cron 运行历史与入站 Webhook 定义（均受 PathFence 保护）
+    cronRunsDir: path.join(stateRoot, 'cron', 'runs'),
+    webhooksFile: path.join(stateRoot, 'webhooks.json'),
   };
 }
 

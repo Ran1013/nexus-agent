@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { PermissionPresetSchema } from './permissions.js';
 import { BudgetConfigSchema, ModelRoutingConfigSchema } from './usage.js';
 import { VoiceSettingsSchema } from './voice.js';
+import { CronDeliveryConfigSchema } from './cron.js';
 
 export const ModelDescriptorSchema = z.object({
   id: z.string(),
@@ -130,6 +131,12 @@ export const CronTaskSchema = z.object({
   lastStatus: z.enum(['success', 'failed', 'running']).nullable().default(null),
   lastDurationMs: z.number().nullable().default(null),
   lastMessage: z.string().nullable().default(null),
+  /** V10：失败后的最大重试次数（0~3，默认 0 即不重试）。 */
+  maxRetries: z.number().int().min(0).max(3).default(0),
+  /** V10：两次重试之间的等待毫秒数（默认 5000）。 */
+  retryDelayMs: z.number().int().min(0).max(600_000).default(5000),
+  /** V10：执行完成后的推送配置。 */
+  delivery: CronDeliveryConfigSchema.default({ mode: 'none' }),
 });
 export type CronTask = z.infer<typeof CronTaskSchema>;
 

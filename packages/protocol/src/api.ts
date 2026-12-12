@@ -12,6 +12,7 @@ import { SessionEnvironmentSchema } from './ssh.js';
 import { SessionBudgetSnapshotSchema } from './usage.js';
 import { BrowserConfigSchema, BrowserStatusSchema } from './browser.js';
 import { SubagentRecordSchema } from './subagents.js';
+import { CronDeliveryConfigSchema } from './cron.js';
 
 /* ---------------------------- 会话视图 ---------------------------- */
 
@@ -232,6 +233,12 @@ export const CronUpsertSchema = z.object({
   sessionId: z.string().nullable().optional(),
   permissionPreset: z.enum(['read-only', 'workspace-write', 'danger-full-access']).optional(),
   enabled: z.boolean().optional(),
+  /** V10：失败后的最大重试次数（0~3）。 */
+  maxRetries: z.number().int().min(0).max(3).optional(),
+  /** V10：两次重试之间的等待毫秒数。 */
+  retryDelayMs: z.number().int().min(0).max(600_000).optional(),
+  /** V10：执行完成后的推送配置。 */
+  delivery: CronDeliveryConfigSchema.optional(),
 });
 export type CronUpsert = z.infer<typeof CronUpsertSchema>;
 

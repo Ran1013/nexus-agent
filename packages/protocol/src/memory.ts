@@ -21,6 +21,8 @@ export const MemoryDocumentSchema = z.object({
   /** 是否超过 8 KB 上限（读取时未截断，写入前为真实长度）。 */
   exceeded: z.boolean().default(false),
   updatedAt: z.string().nullable().default(null),
+  /** V10：该层记忆正文中解析出的全部 `#标签`。 */
+  tags: z.array(z.string()).optional(),
 });
 export type MemoryDocument = z.infer<typeof MemoryDocumentSchema>;
 
@@ -112,10 +114,33 @@ export const DiffLineSchema = z.object({
 });
 export type DiffLine = z.infer<typeof DiffLineSchema>;
 
-/** 草稿详情（列表接口附加实时 Diff 与目标路径）。 */
+/** V10：记忆冲突类型。 */
+export const MemoryConflictKindSchema = z.enum(['contradiction', 'duplicate']);
+export type MemoryConflictKind = z.infer<typeof MemoryConflictKindSchema>;
+
+/**
+ * V10：记忆冲突检测结果。
+ *
+ * - `contradiction`：与既有记忆在同主题 / 同键名上取值冲突，或正反极性冲突；
+ * - `duplicate`：与既有记忆的词元 Jaccard 相似度 >= 0.75。
+ */
+export const MemoryConflictSchema = z.object({
+  kind: MemoryConflictKindSchema,
+  /** 既有记忆命中的行（原文）。 */
+  existingLine: z.string().default(''),
+  /** 新提议的文本。 */
+  proposedLine: z.string().default(''),
+  /** 人类可读的判定理由。 */
+  reason: z.string().default(''),
+});
+export type MemoryConflict = z.infer<typeof MemoryConflictSchema>;
+
+/** 草稿详情（列表接口附加实时 Diff、目标路径与冲突检测结果）。 */
 export type DraftDetail = DraftProposal & {
   diff: DiffLine[];
   targetPath?: string;
+  /** V10：记忆草稿与既有记忆的冲突 / 重复检测结果。 */
+  conflicts?: MemoryConflict[];
 };
 
 /* ------------------------------------------------------------------ */

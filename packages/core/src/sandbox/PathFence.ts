@@ -110,6 +110,10 @@ export class PathFence {
       // （浏览器 Cookie / 本地存储绝不允许模型直接读写）
       path.join(this.stateRoot, 'browser.json'),
       path.join(this.stateRoot, 'browser-profile'),
+      // V10：Cron 运行历史目录（模型绝不可篡改或清空运行记录）
+      path.join(this.stateRoot, 'cron'),
+      // V10：入站 Webhook 定义（内含 nx1: 密文密钥，绝不允许模型读取）
+      path.join(this.stateRoot, 'webhooks.json'),
     ];
     // 软链接别名（macOS /var → /private/var）必须一并纳入受保护前缀，
     // 否则同一目录会被 Seatbelt profile 与同步判定当成两个不同路径。
@@ -127,6 +131,8 @@ export class PathFence {
         'usage',
         'browser.json',
         'browser-profile',
+        'cron',
+        'webhooks.json',
       ]) {
         out.push(path.join(this.rawStateRoot, rel));
       }
