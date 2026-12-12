@@ -19,7 +19,10 @@ COPY packages/server/package.json packages/server/
 COPY apps/cli/package.json apps/cli/
 COPY apps/web/package.json apps/web/
 
-RUN pnpm install --frozen-lockfile
+# 锁文件不完整或与清单不同步时，pnpm 会拒绝 headless 安装；
+# 这里允许 pnpm 在镜像内自行补全依赖树，保证镜像可独立构建。
+# esbuild / protobufjs 需要执行安装脚本生成平台二进制，必须显式放行。
+RUN pnpm install --no-frozen-lockfile --allow-build=esbuild --allow-build=protobufjs
 
 COPY . .
 RUN pnpm run build

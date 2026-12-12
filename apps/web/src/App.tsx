@@ -20,7 +20,6 @@ export function App() {
   const providers = useAppStore((s) => s.providers);
   const onboardingVisible = useAppStore((s) => s.onboardingVisible);
   const completeOnboarding = useAppStore((s) => s.completeOnboarding);
-  const closeOnboarding = useAppStore((s) => s.closeOnboarding);
 
   useEffect(() => {
     void bootstrap();
@@ -51,7 +50,7 @@ export function App() {
           <OnboardingWizard
             providers={providers}
             onComplete={completeOnboarding}
-            onSkip={closeOnboarding}
+            onSkip={completeOnboarding}
           />
         </div>
         <Toasts />

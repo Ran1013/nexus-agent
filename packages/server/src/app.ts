@@ -690,13 +690,21 @@ export function createApp(options: AppOptions): Hono {
     return c.json({ ok: true, name, enabled: body.enabled });
   });
 
-  /** 删除技能。 */
+  /**
+   * 删除技能。
+   *
+   * 未显式指定 `scope` 时，先按技能实际来源定位：
+   * 用户级技能在 `<stateRoot>/skills/`，项目级技能在 `<workspace>/.nexus/skills/`，
+   * 两者都能删掉，不会因为默认 user 作用域而让项目级技能永远删不掉。
+   */
   app.delete('/api/skills/:name', async (c) => {
     const name = c.req.param('name');
-    const scope = (c.req.query('scope') === 'project' ? 'project' : 'user') as
-      | 'user'
-      | 'project';
     const workspace = currentWorkspace();
+    const scopeParam = c.req.query('scope');
+    const scope =
+      scopeParam === 'project' || scopeParam === 'user'
+        ? (scopeParam as 'user' | 'project')
+        : (await host.skillManager.get(name, workspace))?.source ?? 'user';
     const ok = await host.skillManager.remove(name, scope, workspace);
     if (!ok) return c.json({ error: '技能不存在' }, 404);
     await host.refreshSkills(workspace);

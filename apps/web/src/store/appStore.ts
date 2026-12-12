@@ -205,9 +205,8 @@ export interface AppState {
   loadMcp: () => Promise<void>;
   loadCron: () => Promise<void>;
   loadSettings: () => Promise<void>;
-  /* V11：重新打开 / 关闭首次启动引导向导。 */
+  /* V11：重新打开 / 完成首次启动引导向导。 */
   openOnboarding: () => void;
-  closeOnboarding: () => void;
   completeOnboarding: () => Promise<void>;
   loadSshProfiles: () => Promise<void>;
   openChangesDrawer: (checkpointId?: string) => void;
@@ -910,10 +909,6 @@ export const useAppStore = create<AppState>((set, get) => {
 
     openOnboarding() {
       set({ onboardingVisible: true });
-    },
-
-    closeOnboarding() {
-      set({ onboardingVisible: false });
     },
 
     async completeOnboarding() {
