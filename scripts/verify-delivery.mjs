@@ -3211,6 +3211,527 @@ fs.rmSync(v7Outside, { recursive: true, force: true });
   }
 }
 
+// ============================================================
+// V9：纯 TS 浏览器自动化（CDP）+ 后台并行子任务看板 全链路自检
+// 全部离线：CDP 一律走 MockCdpTransport，绝不启动真实 Chrome、绝不访问公网。
+// ============================================================
+{
+  const core = await import('../packages/core/dist/index.js');
+  const {
+    BrowserUrlGuard,
+    assertLoopbackCdpUrl,
+    CdpClient,
+    MockCdpTransport,
+    BrowserSessionManager,
+    browserTools,
+    HarnessHost,
+    AttachmentStore,
+    PathFence,
+    ConfigStore,
+    ToolRegistry,
+    nexusPaths,
+  } = core;
+
+  /* ---------- V9-1：URL 安全守卫（SSRF） ---------- */
+  {
+    const guard = new BrowserUrlGuard();
+    const hardBlocked = ['file:///etc/passwd', 'chrome://settings', 'javascript:alert(1)', 'data:text/html,x'];
+    const hardOk = hardBlocked.every((url) => {
+      try {
+        guard.assertNavigable(url);
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    check('V9 浏览器 URL 守卫：file:// / chrome:// / javascript: / data: 一律硬拦截', hardOk);
+
+    let localhostBlocked = false;
+    try {
+      guard.assertNavigable('http://127.0.0.1:8080/');
+    } catch {
+      localhostBlocked = true;
+    }
+    check('V9 浏览器 URL 守卫：默认拦截本机回环地址', localhostBlocked);
+
+    const localGuard = new BrowserUrlGuard({ allowLocalhost: true });
+    let localhostAllowed = false;
+    try {
+      localGuard.assertNavigable('http://127.0.0.1:8080/');
+      localhostAllowed = true;
+    } catch {
+      localhostAllowed = false;
+    }
+    check('V9 浏览器 URL 守卫：allowLocalhost 开启后放行回环地址', localhostAllowed);
+
+    let privateBlocked = false;
+    try {
+      localGuard.assertNavigable('http://192.168.1.10/');
+    } catch {
+      privateBlocked = true;
+    }
+    let metadataBlocked = false;
+    try {
+      localGuard.assertNavigable('http://169.254.169.254/latest/meta-data/');
+    } catch {
+      metadataBlocked = true;
+    }
+    check(
+      'V9 浏览器 URL 守卫：内网与云元数据地址即使放开本机也一律拒绝',
+      privateBlocked && metadataBlocked,
+    );
+  }
+
+  /* ---------- V9-2：CDP 调试地址强制回环 ---------- */
+  {
+    let publicRejected = false;
+    try {
+      assertLoopbackCdpUrl('http://192.168.1.5:9222');
+    } catch {
+      publicRejected = true;
+    }
+    let loopbackOk = false;
+    try {
+      assertLoopbackCdpUrl('http://127.0.0.1:9222');
+      loopbackOk = true;
+    } catch {
+      loopbackOk = false;
+    }
+    check('V9 CDP 调试地址：拒绝公网/局域网，仅允许回环', publicRejected && loopbackOk);
+  }
+
+  /* ---------- V9-3：CDP 客户端全链路（Mock 传输层） ---------- */
+  {
+    const transport = new MockCdpTransport();
+    const client = new CdpClient(transport);
+    await client.navigate('https://example.com/');
+    const summary = await client.getDocumentText();
+    const click = await client.click('#login');
+    const typed = await client.type('#secret', 'hunter2');
+    const evaluated = await client.evaluate('document.title');
+    const screenshot = await client.captureScreenshot({ fullPage: true });
+    check(
+      'V9 CDP 客户端：导航 / 取正文 / 点击 / 输入 / 求值 / 截图全部可用（离线 Mock）',
+      summary.title === 'Example Domain' &&
+        summary.text.includes('Example Domain') &&
+        click.found === true &&
+        click.url === 'https://example.com/home' &&
+        typed.isPassword === true &&
+        typed.value === '' &&
+        evaluated.value === 'Example Domain' &&
+        screenshot.length > 0,
+    );
+    check(
+      'V9 密码输入值自动脱敏（返回结果不含明文）',
+      !JSON.stringify({ typed }).includes('hunter2'),
+    );
+  }
+
+  /* ---------- V9-4：截图落盘附件仓库（0600） ---------- */
+  {
+    const v9State = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v9-shot-'));
+    const store = new AttachmentStore({ rootDir: path.join(v9State, 'attachments') });
+    const manager = new BrowserSessionManager({
+      stateRoot: v9State,
+      profileDir: path.join(v9State, 'browser-profile'),
+      getConfig: () => ({
+        enabled: true,
+        mode: 'isolated',
+        cdpUrl: null,
+        allowLocalhost: false,
+        idleTimeoutMs: 300_000,
+        executablePath: null,
+      }),
+      transportFactory: () => new MockCdpTransport(),
+      detectExecutable: () => '/fake/chrome',
+      spawnChrome: () => ({
+        pid: 0,
+        stderrText: () => 'DevTools listening on ws://127.0.0.1:1/devtools/browser/x',
+        kill: () => undefined,
+        waitForExit: async () => undefined,
+      }),
+    });
+    const tools = browserTools({ browser: manager });
+    const registry = new ToolRegistry();
+    for (const tool of tools) registry.register(tool);
+    const shot = await registry.execute(
+      'browser_screenshot',
+      { fullPage: true },
+      { attachmentStore: store },
+    );
+    const attachmentId = /att_\d{6}_[a-f0-9]{12}/.exec(shot.content)?.[0] ?? '';
+    let mode = 0;
+    if (attachmentId) {
+      const ref = await store.get(attachmentId);
+      mode = fs.statSync(path.join(store.rootDir, ref.relPath)).mode & 0o777;
+    }
+    check(
+      'V9 浏览器截图经附件仓库落盘且文件权限为 0600',
+      attachmentId !== '' && mode === 0o600,
+      `attachmentId=${attachmentId || '无'} mode=${mode.toString(8)}`,
+    );
+    await manager.dispose();
+    fs.rmSync(v9State, { recursive: true, force: true });
+  }
+
+  /* ---------- V9-5：PathFence 保护浏览器配置与 profile ---------- */
+  {
+    const v9State = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v9-fence-'));
+    const fence = new PathFence({ stateRoot: v9State, workspaceRoot: v9State });
+    const protectedBoth =
+      fence.isProtected(path.join(v9State, 'browser.json')) &&
+      fence.isProtected(path.join(v9State, 'browser-profile'));
+    check('V9 PathFence：browser.json 与 browser-profile 均属受保护路径', protectedBoth);
+    fs.rmSync(v9State, { recursive: true, force: true });
+  }
+
+  /* ---------- V9-6：只读预设拦截浏览器交互工具 ---------- */
+  {
+    const v9State = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v9-readonly-'));
+    const manager = new BrowserSessionManager({
+      stateRoot: v9State,
+      profileDir: path.join(v9State, 'browser-profile'),
+      getConfig: () => ({
+        enabled: true,
+        mode: 'isolated',
+        cdpUrl: null,
+        allowLocalhost: false,
+        idleTimeoutMs: 300_000,
+        executablePath: null,
+      }),
+      transportFactory: () => new MockCdpTransport(),
+      detectExecutable: () => '/fake/chrome',
+    });
+    const registry = new ToolRegistry();
+    for (const tool of browserTools({ browser: manager })) registry.register(tool);
+    const click = await registry.execute(
+      'browser_click',
+      { selector: '#login' },
+      { permissionPreset: 'read-only', mode: 'execute', approval: { request: async () => 'rejected' } },
+    );
+    const evalTool = await registry.execute(
+      'browser_eval',
+      { expression: '1+1' },
+      { permissionPreset: 'read-only', mode: 'execute', approval: { request: async () => 'rejected' } },
+    );
+    check(
+      'V9 只读预设下浏览器交互工具（click / eval）被硬拦截',
+      click.isError === true && evalTool.isError === true,
+    );
+    await manager.dispose();
+    fs.rmSync(v9State, { recursive: true, force: true });
+  }
+
+  /* ---------- V9-7：ConfigStore 拒绝非回环 cdpUrl ---------- */
+  {
+    const v9State = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v9-config-'));
+    const store = new ConfigStore(nexusPaths(v9State));
+    let rejected = false;
+    try {
+      store.writeBrowserConfig({ mode: 'attach', cdpUrl: 'http://10.0.0.9:9222' });
+    } catch {
+      rejected = true;
+    }
+    store.writeBrowserConfig({ mode: 'attach', cdpUrl: 'http://127.0.0.1:9222' });
+    check(
+      'V9 浏览器配置：非回环 cdpUrl 被拒绝，回环地址可写入',
+      rejected && store.readBrowserConfig().cdpUrl === 'http://127.0.0.1:9222',
+    );
+    fs.rmSync(v9State, { recursive: true, force: true });
+  }
+
+  /* ---------- V9-8：后台并发子任务 + 单任务取消 + 事件日志 + 索引持久化 ---------- */
+  {
+    const v9State = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v9-subagents-'));
+    const v9Workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v9-subagents-ws-'));
+    const slowProvider = {
+      id: 'v9-verify',
+      async *streamChat(req, signal) {
+        const last = [...req.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+        const roleMatch = /职责：([^\n]+)/.exec(last);
+        const role = roleMatch?.[1]?.trim() ?? '';
+        if (role) {
+          // 快任务：先调一次工具（产生 progress 事件），再给出结论
+          if (role.includes('快任务')) {
+            const hasToolResult = req.messages.some((m) => m.role === 'tool');
+            if (!hasToolResult) {
+              yield {
+                type: 'tool_call',
+                id: 'v9-call',
+                name: 'read_file',
+                args: { path: 'README.md' },
+              };
+              yield { type: 'done', stopReason: 'stop' };
+              return;
+            }
+            yield { type: 'text', text: '快任务结论' };
+            yield { type: 'done', stopReason: 'stop' };
+            return;
+          }
+          // 慢任务：长时间流式输出，便于在执行过程中触发单任务取消
+          for (let i = 0; i < 100; i += 1) {
+            if (signal.aborted) return;
+            yield { type: 'text', text: `进度 ${i}` };
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          yield { type: 'text', text: '慢任务结论' };
+          yield { type: 'done', stopReason: 'stop' };
+          return;
+        }
+        yield { type: 'text', text: '父级结论' };
+        yield { type: 'done', stopReason: 'stop' };
+      },
+    };
+    const host = await HarnessHost.create({
+      stateRoot: v9State,
+      workspaceRoot: v9Workspace,
+      providerFactory: () => slowProvider,
+    });
+    host.config.writeSettings({
+      defaultProviderId: 'v9-verify',
+      defaultModelId: 'v9-model',
+      defaultPermissionPreset: 'workspace-write',
+    });
+    host.config.writeProvider({
+      id: 'v9-verify',
+      name: 'V9 Verify',
+      protocol: 'openai',
+      baseUrl: 'http://127.0.0.1:0/v1',
+      models: [{ id: 'v9-model' }],
+      enabled: true,
+      headers: {},
+    });
+    const session = await host.createSession({ mode: 'build', workspacePath: v9Workspace });
+    await host.setModel(session, 'v9-verify', 'v9-model');
+
+    const dispatches = await host.subagents.spawnBackground(
+      session,
+      [
+        { role: '慢任务', prompt: '慢慢做' },
+        { role: '快任务', prompt: '快点做' },
+      ],
+      0,
+    );
+    check(
+      'V9 后台派发立即返回子任务 id（非阻塞）',
+      dispatches.length === 2 && dispatches.every((d) => typeof d.subSessionId === 'string'),
+    );
+
+    const indexFile = path.join(v9State, 'sessions', session.id, 'subagents', 'index.json');
+    let indexMode = 0;
+    let indexExists = false;
+    for (let i = 0; i < 200; i += 1) {
+      if (fs.existsSync(indexFile)) {
+        indexExists = true;
+        indexMode = fs.statSync(indexFile).mode & 0o777;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    check(
+      'V9 子任务索引 index.json 持久化且权限为 0600',
+      indexExists && indexMode === 0o600,
+      `mode=${indexMode.toString(8)}`,
+    );
+
+    const slow = dispatches.find((d) => d.role === '慢任务');
+    const fast = dispatches.find((d) => d.role === '快任务');
+    await new Promise((r) => setTimeout(r, 200));
+    const cancelled = host.subagents.cancel(session.id, slow.subSessionId);
+    check('V9 单任务取消返回成功且只影响该子任务', cancelled === true);
+
+    let fastDone = false;
+    for (let i = 0; i < 400; i += 1) {
+      const records = await host.subagents.listSubagents(session.id);
+      const fastRecord = records.find((r) => r.subSessionId === fast.subSessionId);
+      const slowRecord = records.find((r) => r.subSessionId === slow.subSessionId);
+      if (fastRecord?.status === 'completed' && slowRecord?.status === 'cancelled') {
+        fastDone = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    check('V9 取消一个子任务后，同批其他子任务照常完成', fastDone);
+
+    const events = await host.subagents.readSubagentEvents(session.id, fast.subSessionId);
+    check('V9 子任务事件日志可读（看板展开视图）', Array.isArray(events) && events.length > 0);
+
+    const progressEvents = session.events.filter((e) => e.type === 'subagent/progress');
+    check('V9 子任务进度事件写入父会话日志', progressEvents.length > 0);
+
+    await host.dispose();
+    fs.rmSync(v9State, { recursive: true, force: true });
+    fs.rmSync(v9Workspace, { recursive: true, force: true });
+  }
+
+  /* ---------- V9-9：worktree 安全清理 ---------- */
+  {
+    const v9State = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v9-worktree-'));
+    const v9Workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v9-worktree-ws-'));
+    const host = await HarnessHost.create({
+      stateRoot: v9State,
+      workspaceRoot: v9Workspace,
+      providerFactory: () => ({
+        id: 'v9-worktree',
+        async *streamChat() {
+          yield { type: 'done', stopReason: 'stop' };
+        },
+      }),
+    });
+    const session = await host.createSession({ mode: 'build', workspacePath: v9Workspace });
+    const indexFile = path.join(v9State, 'sessions', session.id, 'subagents', 'index.json');
+    fs.mkdirSync(path.dirname(indexFile), { recursive: true });
+    fs.writeFileSync(
+      indexFile,
+      JSON.stringify({
+        updatedAt: new Date().toISOString(),
+        records: [
+          {
+            subSessionId: 'evil-sub',
+            parentSessionId: session.id,
+            role: '危险任务',
+            mode: 'worktree',
+            status: 'completed',
+            background: true,
+            prompt: 'x',
+            summary: '',
+            error: null,
+            worktreePath: v9Workspace,
+            diffStat: null,
+            worktreeCleaned: false,
+            latestStep: '',
+            stepCount: 0,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+            finishedAt: null,
+          },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+    const cleanup = await host.subagents.cleanupWorktree(session.id, 'evil-sub');
+    check(
+      'V9 worktree 清理：拒绝删除临时目录 nexus-worktree-* 之外的路径',
+      cleanup.ok === false && cleanup.message.includes('拒绝清理'),
+    );
+    check('V9 worktree 清理：被拒绝的目标目录依然存在', fs.existsSync(v9Workspace));
+    await host.dispose();
+    fs.rmSync(v9State, { recursive: true, force: true });
+    fs.rmSync(v9Workspace, { recursive: true, force: true });
+  }
+
+  /* ---------- V9-10：零重型浏览器依赖扫描 ---------- */
+  {
+    const forbidden = [
+      'playwright',
+      'playwright-core',
+      'puppeteer',
+      'puppeteer-core',
+      'selenium-webdriver',
+      'chrome-remote-interface',
+      'ws',
+      'better-sqlite3',
+      'sqlite3',
+      'sharp',
+      'node-pty',
+      'ssh2',
+    ];
+    const hits = [];
+    const scanPkg = (dir) => {
+      if (!fs.existsSync(dir)) return;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === 'node_modules' || entry.name === '.git') continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          scanPkg(full);
+          continue;
+        }
+        if (entry.name !== 'package.json') continue;
+        let pkg = {};
+        try {
+          pkg = JSON.parse(fs.readFileSync(full, 'utf8'));
+        } catch {
+          continue;
+        }
+        const deps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
+        for (const name of Object.keys(deps)) {
+          if (forbidden.includes(name)) hits.push(`${path.relative(root, full)}:${name}`);
+        }
+      }
+    };
+    scanPkg(path.join(root, 'packages'));
+    scanPkg(path.join(root, 'apps'));
+    const rootPkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+    for (const name of Object.keys({ ...(rootPkg.dependencies ?? {}), ...(rootPkg.devDependencies ?? {}) })) {
+      if (forbidden.includes(name)) hits.push(`package.json:${name}`);
+    }
+    check('V9 零重型浏览器依赖：未引入 playwright / puppeteer / ws / selenium 等', hits.length === 0, `命中=${hits.join(',') || '无'}`);
+  }
+
+  /* ---------- V9-11：全仓版本一致性 ---------- */
+  {
+    const pkgFiles = [
+      path.join(root, 'package.json'),
+      ...['packages', 'apps'].flatMap((group) => {
+        const dir = path.join(root, group);
+        if (!fs.existsSync(dir)) return [];
+        return fs
+          .readdirSync(dir)
+          .filter((name) => fs.existsSync(path.join(dir, name, 'package.json')))
+          .map((name) => path.join(dir, name, 'package.json'));
+      }),
+    ];
+    const versions = pkgFiles.map((file) => JSON.parse(fs.readFileSync(file, 'utf8')).version);
+    check(
+      'V9 全仓 package.json 版本统一为 0.0.9',
+      versions.length > 0 && versions.every((v) => v === '0.0.9'),
+      `版本集合=${[...new Set(versions)].join(',')}`,
+    );
+  }
+
+  /* ---------- V9-12：参考仓库零改动 ---------- */
+  {
+    const v9Refs = ['deepseek-harness', 'emperor-agent', 'hermes-agent', 'wali'];
+    const v9WorkspaceRoot = path.resolve(root, '..');
+    // 以 V9 计划文件的修改时间为界：本次 V9 开发期间参考仓库不得有任何改动
+    const v9Plan = [
+      path.join(v9WorkspaceRoot, 'V9_DEVELOPMENT_PLAN.md'),
+      path.join(v9WorkspaceRoot, 'DEVELOPMENT_PLAN.md'),
+    ].find((file) => fs.existsSync(file));
+    const v9Cutoff = v9Plan ? fs.statSync(v9Plan).mtimeMs : 0;
+    let changed = 0;
+    for (const ref of v9Refs) {
+      const dir = path.join(v9WorkspaceRoot, ref);
+      if (!fs.existsSync(dir)) continue;
+      const walk = (d) => {
+        for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
+          if (entry.name === 'node_modules' || entry.name === '.git') continue;
+          const full = path.join(d, entry.name);
+          if (entry.isDirectory()) walk(full);
+          else if (fs.statSync(full).mtimeMs > v9Cutoff) changed += 1;
+        }
+      };
+      walk(dir);
+    }
+    check('V9 四个参考仓库零改动（deepseek-harness / emperor-agent / hermes-agent / wali）', changed === 0, `改动文件数=${changed}`);
+  }
+
+  /* ---------- V9-13：CDP 仅使用 Node 内置 WebSocket 与标准库 ---------- */
+  {
+    const cdpSource = fs.readFileSync(
+      path.join(root, 'packages', 'core', 'src', 'browser', 'CdpTransport.ts'),
+      'utf8',
+    );
+    const usesBuiltin = cdpSource.includes('globalThis') && cdpSource.includes('WebSocket');
+    const imports = [...cdpSource.matchAll(/from '([^']+)'/g)].map((m) => m[1]);
+    check(
+      'V9 CDP 传输层只用 Node 内置 WebSocket（无任何第三方导入）',
+      usesBuiltin && imports.length === 0,
+      `第三方导入=${imports.join(',') || '无'}`,
+    );
+  }
+}
+
 // 5. 停止守护进程
 child.kill('SIGTERM');
 await new Promise((r) => setTimeout(r, 500));
