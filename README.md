@@ -170,6 +170,51 @@ nexus search <关键词>                       # 跨会话对话正文检索
 
 ## 6. 架构
 
+```mermaid
+flowchart LR
+  subgraph 入口层
+    CLI[apps/cli<br/>nexus CLI]
+    WEB[apps/web<br/>Vite + React 19 工作台]
+  end
+
+  subgraph 服务层
+    SRV[packages/server<br/>Hono · Bearer 鉴权 · SSE · 静态托管]
+  end
+
+  subgraph 内核层
+    HOST[packages/core<br/>HarnessHost]
+    LOOP[AgentLoop]
+    TOOLS[ToolRegistry]
+    SKILL[SkillManager + SkillLoader]
+    PLUG[PluginRegistry]
+    MEM[MemoryGuard + MemoryStore]
+    FENCE[PathFence + Seatbelt]
+    CRON[CronScheduler + CronRunStore]
+    DEP[ServiceGenerator<br/>launchd / systemd]
+  end
+
+  subgraph 状态层
+    STATE[(~/.nexus-agent<br/>sessions · memory · skills<br/>config · secrets)]
+  end
+
+  CLI -->|HTTP + SSE 127.0.0.1| SRV
+  WEB -->|HTTP + SSE 127.0.0.1| SRV
+  SRV --> HOST
+  HOST --> LOOP
+  LOOP --> TOOLS
+  LOOP --> SKILL
+  LOOP --> MEM
+  TOOLS --> FENCE
+  HOST --> PLUG
+  HOST --> CRON
+  HOST -.->|服务文件生成| DEP
+  LOOP <-->|读写| STATE
+  HOST <-->|读写| STATE
+  DEP -.->|LaunchAgent / systemd unit| OS[操作系统服务管理器]
+```
+
+文字版结构：
+
 ```text
 apps/cli  ─┐
            ├─ HTTP + SSE (127.0.0.1) ─> packages/server ─> packages/core (HarnessHost)
@@ -263,12 +308,161 @@ description: 这个技能做什么
 
 工具统一以 `mcp__<server>__<tool>` 命名注册进工具表，可在 Web 能力中心或 `nexus mcp add/remove` 中管理。
 
-## 8. 测试与状态隔离
+## 8. V11：技能插件可视化工作台 + 生产级打包部署
+
+### 8.1 技能工作台（Web / CLI / REST 三入口）
+
+技能不再只能靠手写 `SKILL.md` 文件管理，现在可以在 Web 工作台里可视化完成全生命周期：
+
+| 能力 | 说明 |
+| :--- | :--- |
+| 列表 | 展示全部技能的来源（`user` / `project`）、启停状态、描述与文件路径，支持搜索 |
+| 详情 | 读取完整 `SKILL.md` 正文与同目录附属资源清单 |
+| 在线编辑 | 直接在浏览器里改写 `SKILL.md` 并保存；覆盖前自动备份旧版本到版本目录 |
+| 启停 | 一键停用后该技能**不再注入系统提示词**，状态落盘到 `<stateRoot>/skills-state.json`（0600） |
+| 删除 | 删除前自动备份旧版本，可回溯 |
+| 导入 | 粘贴或选择 `.md` 文件导入，走完整安全校验链 |
+| 导出 | 单技能导出为 `.md` 下载，响应强制 `Content-Disposition: attachment` + `X-Content-Type-Options: nosniff` |
+| 模板市场 | 5 个开箱即用的内置模板，一键安装并热生效 |
+
+安全铁律（`SkillManager` 全部复用既有实现，绝不重写）：
+
+- 技能名必须通过 `SKILL_NAME_PATTERN`（`^[a-z0-9][a-z0-9-_]{1,62}$`），
+  杜绝 `../` 路径穿越与大小写歧义。
+- 正文必须通过 `assertSkillMarkdown`（YAML Frontmatter 合法、`name` 与 `description` 非空、正文非空），
+  且 Frontmatter 里的 `name` 必须与请求名一致。
+- 正文必须通过 `MemoryGuard.assert`：明文密钥（`sk-…`、`ghp_…`、`AKIA…`、PEM 私钥、Bearer 令牌等）
+  与提示注入语句（`ignore all previous instructions`、「忽略之前的指令」等）一律拒绝落盘。
+- `<stateRoot>/skills-state.json` 纳入 `PathFence.protectedPaths` 与 Seatbelt 拒绝列表，
+  模型在任何权限预设下都**无法篡改技能启停开关**。
+
+### 8.2 内置技能模板库
+
+| 模板名 | 用途 |
+| :--- | :--- |
+| `code-review` | 代码审查清单与安全红线 |
+| `daily-briefing` | 每日工作简报与巡检汇总 |
+| `doc-summarizer` | 长文档结构化提炼 |
+| `browser-qa` | 网页巡检与前端页面验收 |
+| `bug-triage` | 故障定位与复现分析 |
+
+全部模板在构建期就通过了 `assertSkillMarkdown` 与 `MemoryGuard` 校验，并由单元测试逐个复验。
+
+### 8.3 插件可观测面板
+
+`PluginRegistry` 在注册时按插件 ID 分别记录其挂载的 `tools / commands / channels / environments /
+beforeStepHooks / afterTurnHooks` 数量与名称，暴露 `listSummaries(): PluginSummary[]`，
+经 `GET /api/plugins` 只读接口与 Web 工作台的「已加载插件」区域展示，一眼看清内核挂了哪些扩展点。
+
+### 8.4 首次启动引导向导
+
+首次启动且**尚未配置任何模型提供方**时，Web 前端展示 3 步轻量向导：
+
+1. 配置首个模型提供方（OpenAI 兼容 / Anthropic），可一键测试连通；
+2. 确认默认工作目录，并速览飞书通道 / 浏览器 CDP / 离线知识库 / 定时任务四项核心能力；
+3. 完成引导进入对话（写入 `settings.onboardingCompleted: true`）。
+
+支持随时「跳过引导」，也可在全局设置页点击「重新打开新手引导」。
+
+### 8.5 四种启动方式
+
+#### 方式一：本地开发
+
+```bash
+pnpm install
+pnpm build
+nexus                 # CLI 交互式会话
+nexus web             # 本地 Web 工作台
+```
+
+#### 方式二：CLI 技能与部署命令
+
+```bash
+nexus skills list                    # 列出全部技能（含启停状态）
+nexus skills show <name>             # 查看完整 SKILL.md
+nexus skills enable <name>           # 启用（重新注入系统提示词）
+nexus skills disable <name>          # 停用
+nexus skills install-template code-review
+nexus skills delete <name>
+nexus plugins list                   # 列出已注册插件与扩展点计数
+```
+
+#### 方式三：Docker Compose（默认只绑定本机）
+
+```bash
+docker compose up -d --build
+curl http://127.0.0.1:4318/api/health
+```
+
+`docker-compose.yml` 默认端口映射为 `127.0.0.1:4318:4318`，**绝不把本地 Agent 暴露到公网**；
+状态卷挂载到容器内 `/data`（对应 `NEXUS_HOME=/data`）。如需对外访问，请自行配置反向代理与鉴权后再放开绑定地址。
+
+`Dockerfile` 为多阶段构建（Node 22 + pnpm build → 精简运行层），运行时使用**非 root 用户 `node`**，
+内置 `HEALTHCHECK` 探测 `/api/health`；`.dockerignore` 排除 `node_modules`、`.git`、`dist` 与本地密钥。
+
+#### 方式四：macOS launchd / Linux systemd 守护进程
+
+```bash
+# 预览将要写入的服务文件（不落盘）
+nexus daemon install --dry-run
+
+# 生成并安装（默认平台按当前系统推断）
+nexus daemon install
+nexus daemon service-status
+nexus daemon uninstall
+```
+
+- macOS 生成 `com.nexus-agent.daemon.<name>.plist`（LaunchAgent，XML 特殊字符 `& < > " '` 严格转义）；
+- Linux 生成 `<name>.service`（systemd user unit，含 `[Unit]` / `[Service]` / `[Install]` 与 `Restart=on-failure`）。
+
+两个命令都支持 `--platform darwin|linux` 与 `--target-dir <dir>`（便于隔离测试）。
+**本命令只生成服务文件，绝不自动调用 `launchctl` / `systemctl`**：加载服务由用户自行决定。
+
+### 8.6 安全模型小结
+
+| 面向 | 机制 |
+| :--- | :--- |
+| 密钥存储 | AES-256-GCM 加密落盘（`nx1:iv:tag:ciphertext`），本地密钥文件 0600，界面永不回显明文 |
+| 路径隔离 | `PathFence`（realpath 归一 + 受保护路径表 + 高敏凭据区）+ macOS Seatbelt profile |
+| 内核私有区 | `secrets` / `config` / `memory` / `projects` / `drafts` / `checkpoints` / `usage` / `attachments` / `channels` / `cron` / `webhooks.json` / `skills-state.json` 全部写禁区 |
+| SSRF | 联网工具仅允许 http/https，拦截内网地址与回环地址（可配置） |
+| Webhook | HMAC-SHA256 签名 + 时间戳窗口防重放 + 请求体上限 + 单 Hook 限流 |
+| 本地接口 | Bearer Token + `Origin` 同源校验，防 DNS Rebinding 与本地网页 CSRF |
+| 内容安全 | `MemoryGuard` 拦截明文密钥与提示注入；技能导出强制附件下载 + `nosniff` |
+
+## 9. V1–V11 能力矩阵
+
+| 版本 | 主题 | 关键能力 |
+| :--- | :--- | :--- |
+| V1 | 内核骨架 | HarnessHost / AgentLoop / 双协议 Provider / 工具注册表 / 权限三预设与审批 / `/plan` 规划闭环 |
+| V2 | 长期记忆与自进化 | 三层 Markdown 记忆 + 草稿审阅闭环 + 复盘提炼（DistillEngine）+ 跨会话检索 |
+| V3 | 多模态与外部通道 | 图片附件与识图 / 飞书通道与卡片交互 / 联网搜索与抓取（SSRF 硬拦截） |
+| V4 | 远程与回滚 | SSH 执行环境（系统 OpenSSH）/ 零侵入工作区快照与一键回滚 / 工作区变更审查 |
+| V5 | 成本治理 | 多模型角色路由（429/5xx 单次回退）/ 按月 JSONL 用量账本 / 分级预算熔断（80% 预警、100% 拦截） |
+| V6 | 文档附件 | PDF / Word / Excel / PPT 纯 TS 提取、附件引用与模型闭环 |
+| V7 | 离线知识库 | 纯 TS BM25 倒排索引、集合管理、知识库工具与 `/kb` 命令 |
+| V8 | 飞书文档与语音 | 云文档互通（导入 / 导出）、OpenAI 兼容语音 STT / TTS、飞书文件通道 |
+| V9 | 浏览器与子任务 | 纯 TS CDP 浏览器引擎与 SSRF 守卫 / 后台并行子任务与 worktree 隔离 |
+| V10 | 主动巡检与可观测 | Cron 运行历史与重试 / HMAC 入站 Webhook / 上下文 Token 水位与压缩 / 记忆冲突检测与标签 |
+| V11 | 技能工作台与生产部署 | 技能插件可视化工作台 + 内置模板库 + 插件可观测面板 + 首次启动引导向导 + launchd/systemd 安装器 + Docker 容器化 + 生产级文档 |
+
+## 10. 测试与状态隔离
 
 - 全部测试使用 `os.tmpdir()` 下的临时目录作为 `stateRoot`，**不会**写入真实的 `~/.nexus-agent`
 - 单元测试覆盖：密钥加解密、日志崩溃自愈与投影一致性、两种协议的真实 SSE 流式解析与取消、
   权限围栏与符号链接逃逸、`/plan` 硬拦截、`/goal` 自动续跑与重启不偷跑、MCP stdio 真实联调、
   子 Agent 并行委派与 worktree 隔离、守护服务 HTTP + SSE 端到端、CLI 子命令与单次执行流程
+
+### 门禁验收命令
+
+```bash
+pnpm run build && pnpm run typecheck && pnpm run test && node scripts/verify-delivery.mjs
+```
+
+`scripts/verify-delivery.mjs` 是**全离线**交付自检：它会拉起真实守护进程与本地 mock 模型，
+逐项验证 Web 静态托管、Bearer 鉴权、Origin 校验、记忆草稿闭环、密钥密文落盘、
+V11 技能工作台 API 与模板安装、插件摘要、守护进程服务生成器、Docker 配置与文档完整性，
+并确认四个参考仓库零改动、真实 `~/.nexus-agent` 未被创建。
 
 ```bash
 pnpm typecheck && pnpm test && pnpm build

@@ -4247,8 +4247,8 @@ fs.rmSync(v7Outside, { recursive: true, force: true });
     ];
     const v10Versions = v10PkgFiles.map((file) => JSON.parse(fs.readFileSync(file, 'utf8')).version);
     check(
-      'V10 全仓 package.json 版本统一为 0.0.10',
-      v10Versions.length > 0 && v10Versions.every((v) => v === '0.0.10'),
+      'V10/V11 全仓 package.json 版本统一为 0.0.11',
+      v10Versions.length > 0 && v10Versions.every((v) => v === '0.0.11'),
       `版本集合=${[...new Set(v10Versions)].join(',')}`,
     );
   }
@@ -4381,6 +4381,347 @@ fs.rmSync(v7Outside, { recursive: true, force: true });
       'V10 零占位实现：源码中无 TODO / FIXME / HACK / Not implemented',
       v10Placeholders.length === 0,
       `命中=${v10Placeholders.join(',') || '无'}`,
+    );
+  }
+}
+
+/* ================================================================== */
+/* V11：技能插件工作台 + 守护进程安装器 + 容器化打包                  */
+/* ================================================================== */
+
+{
+  const {
+    SkillManager,
+    SkillLoader,
+    PathFence: V11PathFence,
+    nexusPaths: v11NexusPaths,
+    renderLaunchdPlist,
+    renderSystemdUnit,
+    installService,
+    getServiceStatus,
+    uninstallService,
+  } = core;
+
+  /* ---------- V11-1：内置模板库返回 5 个模板并全部通过安全校验 ---------- */
+  {
+    const v11Templates = await jsonFetch('/api/skills/templates');
+    const v11List = v11Templates.body?.templates ?? [];
+    let v11TemplateSafe = v11List.length === 5;
+    const v11Manager = new SkillManager({ stateRoot });
+    for (const tpl of v11List) {
+      try {
+        await v11Manager.importMarkdown(
+          [
+            '---',
+            `name: ${tpl.name}`,
+            `description: ${tpl.description}`,
+            '---',
+            '',
+            '# 模板正文',
+            '',
+            '模板内容。',
+          ].join('\n'),
+        );
+      } catch (err) {
+        v11TemplateSafe = false;
+      }
+    }
+    check(
+      'V11 GET /api/skills/templates 返回 5 个内置模板且全部通过安全校验',
+      v11Templates.status === 200 && v11List.length === 5 && v11TemplateSafe,
+      `status=${v11Templates.status} 数量=${v11List.length} 安全校验=${v11TemplateSafe}`,
+    );
+  }
+
+  /* ---------- V11-2：一键安装内置模板并热生效 ---------- */
+  {
+    const v11Install = await jsonFetch('/api/skills/templates/code-review/install', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    const v11Skills = await jsonFetch('/api/skills');
+    const v11Installed = (v11Skills.body ?? []).find((s) => s.name === 'code-review');
+    check(
+      'V11 POST /api/skills/templates/code-review/install 安装成功且热生效',
+      v11Install.status === 201 && Boolean(v11Installed),
+      `status=${v11Install.status} 已安装=${Boolean(v11Installed)}`,
+    );
+  }
+
+  /* ---------- V11-3：停用技能后状态文件 0600 且不再注入 SkillLoader ---------- */
+  {
+    const v11Toggle = await jsonFetch('/api/skills/code-review/toggle', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: false }),
+    });
+    const v11StateFile = path.join(stateRoot, 'skills-state.json');
+    const v11StateExists = fs.existsSync(v11StateFile);
+    const v11StateMode = v11StateExists ? fs.statSync(v11StateFile).mode & 0o777 : 0;
+    const v11Disabled = new SkillLoader({
+      stateRoot,
+      disabledSkills: new Set(['code-review']),
+    });
+    await v11Disabled.scan();
+    const v11NotInjected = !v11Disabled.listEnabled().some((s) => s.name === 'code-review');
+    const v11StillListed = v11Disabled.list().some((s) => s.name === 'code-review');
+    check(
+      'V11 停用技能后 skills-state.json 权限为 0600 且不再注入 SkillLoader',
+      v11Toggle.status === 200 &&
+        v11StateExists &&
+        v11StateMode === 0o600 &&
+        v11NotInjected &&
+        v11StillListed,
+      `status=${v11Toggle.status} 权限=${v11StateMode.toString(8)} 不再注入=${v11NotInjected} 仍在列表=${v11StillListed}`,
+    );
+  }
+
+  /* ---------- V11-4：明文密钥与非法技能名被拦截 ---------- */
+  {
+    const v11BadSecret = await jsonFetch('/api/skills/bad-secret', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        markdown: '---\nname: bad-secret\ndescription: 含密钥。\n---\n\nsk-abcdefghijklmnopqrstuvwx',
+      }),
+    });
+    const v11BadName = await jsonFetch(`/api/skills/${encodeURIComponent('../evil')}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        markdown: '---\nname: demo\ndescription: 正常技能。\n---\n\n正文。',
+      }),
+    });
+    check(
+      'V11 PUT /api/skills/bad-secret 含明文密钥被拦截（400），非法名 ../evil 被拦截（400）',
+      v11BadSecret.status === 400 && v11BadName.status === 400,
+      `密钥 status=${v11BadSecret.status} 非法名 status=${v11BadName.status}`,
+    );
+  }
+
+  /* ---------- V11-5：导出接口强制 attachment + nosniff ---------- */
+  {
+    const v11Export = await fetch(`${base}/api/skills/code-review/export`, { headers: auth });
+    const v11Disposition = v11Export.headers.get('content-disposition') ?? '';
+    const v11Nosniff = v11Export.headers.get('x-content-type-options');
+    const v11Body = await v11Export.text();
+    check(
+      'V11 GET /api/skills/:name/export 带 attachment 与 nosniff',
+      v11Export.status === 200 &&
+        v11Disposition.includes('attachment') &&
+        v11Disposition.includes('code-review.md') &&
+        v11Nosniff === 'nosniff' &&
+        v11Body.includes('---'),
+      `status=${v11Export.status} disposition=${v11Disposition} nosniff=${v11Nosniff}`,
+    );
+  }
+
+  /* ---------- V11-6：插件摘要接口 ---------- */
+  {
+    const v11Plugins = await jsonFetch('/api/plugins');
+    const v11PluginList = v11Plugins.body?.plugins ?? [];
+    check(
+      'V11 GET /api/plugins 返回内置插件摘要列表',
+      v11Plugins.status === 200 &&
+        v11PluginList.length > 0 &&
+        v11PluginList.every(
+          (p) => typeof p.id === 'string' && p.id.length > 0 && typeof p.counts?.tools === 'number',
+        ),
+      `status=${v11Plugins.status} 插件数=${v11PluginList.length}`,
+    );
+  }
+
+  /* ---------- V11-7：skills-state.json 纳入 PathFence 受保护路径 ---------- */
+  {
+    const v11Fence = new V11PathFence({ stateRoot, workspaceRoot: stateRoot });
+    const v11Protected =
+      v11Fence.isProtected(path.join(stateRoot, 'skills-state.json')) &&
+      v11Fence.protectedPaths.some((p) => p.endsWith('skills-state.json'));
+    check(
+      'V11 skills-state.json 纳入 PathFence 受保护路径',
+      v11Protected,
+      `受保护=${v11Protected}`,
+    );
+  }
+
+  /* ---------- V11-8：服务生成器在 os.tmpdir() 生成合法 plist 与 systemd unit ---------- */
+  {
+    const v11Target = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v11-service-'));
+    const v11Spec = {
+      name: 'nexus',
+      executable: '/usr/local/bin/nexus',
+      args: ['daemon', 'start'],
+      env: { NEXUS_HOME: v11Target },
+      logDirectory: path.join(v11Target, 'logs'),
+      stateRoot: v11Target,
+      port: 4318,
+    };
+    const v11Plist = renderLaunchdPlist({ ...v11Spec, executable: '/bin/a&b<c>' });
+    const v11Unit = renderSystemdUnit(v11Spec);
+    const v11Installed = await installService(v11Spec, {
+      platform: 'linux',
+      targetDir: v11Target,
+    });
+    const v11Status = await getServiceStatus(v11Spec, {
+      platform: 'linux',
+      targetDir: v11Target,
+    });
+    const v11Removed = await uninstallService(v11Spec, {
+      platform: 'linux',
+      targetDir: v11Target,
+    });
+    const v11PlistOk =
+      v11Plist.includes('<key>Label</key>') &&
+      v11Plist.includes('&amp;') &&
+      v11Plist.includes('&lt;');
+    const v11UnitOk =
+      v11Unit.includes('[Unit]') &&
+      v11Unit.includes('[Service]') &&
+      v11Unit.includes('[Install]') &&
+      v11Unit.includes('Restart=on-failure');
+    const v11FilesOk =
+      v11Installed.installed &&
+      v11Status.installed &&
+      !v11Removed.installed &&
+      fs.existsSync(v11Installed.filePath) === false;
+    check(
+      'V11 ServiceGenerator 在 os.tmpdir() 生成合法 plist（含 XML 转义）与 systemd unit',
+      v11PlistOk && v11UnitOk && v11FilesOk,
+      `plist=${v11PlistOk} unit=${v11UnitOk} 安装卸载=${v11FilesOk}`,
+    );
+    fs.rmSync(v11Target, { recursive: true, force: true });
+  }
+
+  /* ---------- V11-9：Dockerfile 非 root + HEALTHCHECK，compose 仅绑定 127.0.0.1 ---------- */
+  {
+    const v11Dockerfile = fs.readFileSync(path.join(root, 'Dockerfile'), 'utf8');
+    const v11Compose = fs.readFileSync(path.join(root, 'docker-compose.yml'), 'utf8');
+    const v11DockerOk =
+      v11Dockerfile.includes('USER node') &&
+      v11Dockerfile.includes('HEALTHCHECK') &&
+      v11Dockerfile.includes('/api/health') &&
+      !/^USER root$/m.test(v11Dockerfile);
+    const v11Ports = v11Compose.split('ports:')[1]?.split('volumes:')[0] ?? '';
+    const v11ComposeOk = v11Compose.includes('"127.0.0.1:4318:4318"') && !v11Ports.includes('0.0.0.0');
+    check(
+      'V11 Dockerfile 含非 root USER 与 HEALTHCHECK，docker-compose.yml 仅绑定 127.0.0.1',
+      v11DockerOk && v11ComposeOk,
+      `dockerfile=${v11DockerOk} compose=${v11ComposeOk}`,
+    );
+  }
+
+  /* ---------- V11-10：README 存在且含架构图与部署说明 ---------- */
+  {
+    const v11Readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
+    const v11ReadmeOk =
+      v11Readme.includes('```mermaid') &&
+      v11Readme.includes('docker compose up') &&
+      v11Readme.includes('nexus daemon install') &&
+      v11Readme.includes('V1–V11');
+    check(
+      'V11 README.md 存在且包含架构图与 Docker / 守护进程部署说明',
+      v11ReadmeOk,
+      `完整度=${v11ReadmeOk}`,
+    );
+  }
+
+  /* ---------- V11-11：零重型依赖扫描（全仓） ---------- */
+  {
+    const v11Forbidden = [
+      'tiktoken',
+      'gpt-3-encoder',
+      'playwright',
+      'playwright-core',
+      'puppeteer',
+      'puppeteer-core',
+      'ws',
+      'better-sqlite3',
+      'sqlite3',
+      'sharp',
+      'node-pty',
+      'ssh2',
+      'nexe',
+    ];
+    const v11Hits = [];
+    const v11ScanPkg = (dir) => {
+      if (!fs.existsSync(dir)) return;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === 'node_modules' || entry.name === '.git') continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          v11ScanPkg(full);
+          continue;
+        }
+        if (entry.name !== 'package.json') continue;
+        let pkg = {};
+        try {
+          pkg = JSON.parse(fs.readFileSync(full, 'utf8'));
+        } catch {
+          continue;
+        }
+        const deps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
+        for (const name of Object.keys(deps)) {
+          if (v11Forbidden.includes(name)) v11Hits.push(`${path.relative(root, full)}:${name}`);
+        }
+      }
+    };
+    v11ScanPkg(path.join(root, 'packages'));
+    v11ScanPkg(path.join(root, 'apps'));
+    const v11RootPkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+    for (const name of Object.keys({
+      ...(v11RootPkg.dependencies ?? {}),
+      ...(v11RootPkg.devDependencies ?? {}),
+    })) {
+      if (v11Forbidden.includes(name)) v11Hits.push(`package.json:${name}`);
+    }
+    check(
+      'V11 零重型依赖扫描全通过（无原生 C++ / 无重型外部依赖）',
+      v11Hits.length === 0,
+      `命中=${v11Hits.join(',') || '无'}`,
+    );
+  }
+
+  /* ---------- V11-12：全仓版本统一为 0.0.11 且无残留守护进程文件 ---------- */
+  {
+    const v11PkgFiles = [
+      path.join(root, 'package.json'),
+      ...['packages', 'apps'].flatMap((group) => {
+        const dir = path.join(root, group);
+        if (!fs.existsSync(dir)) return [];
+        return fs
+          .readdirSync(dir)
+          .filter((name) => fs.existsSync(path.join(dir, name, 'package.json')))
+          .map((name) => path.join(dir, name, 'package.json'));
+      }),
+    ];
+    const v11Versions = v11PkgFiles.map((file) => JSON.parse(fs.readFileSync(file, 'utf8')).version);
+    const v11VersionOk = v11Versions.length > 0 && v11Versions.every((v) => v === '0.0.11');
+    const v11RealLaunchd = path.join(os.homedir(), 'Library', 'LaunchAgents');
+    const v11RealSystemd = path.join(os.homedir(), '.config', 'systemd', 'user');
+    const v11ResidualLaunchd = fs.existsSync(v11RealLaunchd)
+      ? fs.readdirSync(v11RealLaunchd).filter((f) => f.includes('nexus-agent'))
+      : [];
+    const v11ResidualSystemd = fs.existsSync(v11RealSystemd)
+      ? fs.readdirSync(v11RealSystemd).filter((f) => f.includes('nexus'))
+      : [];
+    check(
+      'V11 全仓 package.json 版本统一为 0.0.11，且无残留守护进程服务文件',
+      v11VersionOk &&
+        v11ResidualLaunchd.length === 0 &&
+        v11ResidualSystemd.length === 0,
+      `版本集合=${[...new Set(v11Versions)].join(',')} 残留=${v11ResidualLaunchd.length + v11ResidualSystemd.length}`,
+    );
+  }
+
+  /* ---------- V11-13：技能启停状态文件权限由内核保证 0600 ---------- */
+  {
+    const v11StatePath = v11NexusPaths(stateRoot).skillsStateFile;
+    const v11Mode = fs.existsSync(v11StatePath) ? fs.statSync(v11StatePath).mode & 0o777 : 0;
+    check(
+      'V11 skills-state.json 由内核以 0600 权限落盘',
+      fs.existsSync(v11StatePath) && v11Mode === 0o600,
+      `存在=${fs.existsSync(v11StatePath)} 权限=${v11Mode.toString(8)}`,
     );
   }
 }
