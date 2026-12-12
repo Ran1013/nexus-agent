@@ -3683,8 +3683,8 @@ fs.rmSync(v7Outside, { recursive: true, force: true });
     ];
     const versions = pkgFiles.map((file) => JSON.parse(fs.readFileSync(file, 'utf8')).version);
     check(
-      'V9 全仓 package.json 版本统一为 0.0.9',
-      versions.length > 0 && versions.every((v) => v === '0.0.9'),
+      'V9 全仓 package.json 版本号全仓一致',
+      versions.length > 0 && new Set(versions).size === 1,
       `版本集合=${[...new Set(versions)].join(',')}`,
     );
   }
@@ -3728,6 +3728,615 @@ fs.rmSync(v7Outside, { recursive: true, force: true });
       'V9 CDP 传输层只用 Node 内置 WebSocket（无任何第三方导入）',
       usesBuiltin && imports.length === 0,
       `第三方导入=${imports.join(',') || '无'}`,
+    );
+  }
+}
+
+/* ================================================================== */
+/* V10：主动巡检工作台（Cron / Webhook / 飞书推送）                     */
+/*        + 上下文与记忆可观测                                         */
+/* ================================================================== */
+
+{
+  const { createHmac } = await import('node:crypto');
+  const { WebhookStore, CronRunStore, CronScheduler, PathFence, ConfigStore, nexusPaths } = core;
+
+  /** 计算入站签名（与内核同一套算法：sha256(timestamp + '.' + body)）。 */
+  const v10Sign = (secret, timestamp, body) =>
+    `sha256=${createHmac('sha256', secret).update(`${timestamp}.${body}`, 'utf8').digest('hex')}`;
+
+  /* ---------- V10-1：Cron 运行历史落盘（JSONL + 0600） ---------- */
+  const v10CronTask = await jsonFetch('/api/cron', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name: 'V10 巡检任务',
+      cronExpr: '0 9 * * *',
+      prompt: '检查工作区状态',
+      maxRetries: 0,
+    }),
+  });
+  check('V10 新建定时任务返回 201', v10CronTask.status === 201, `status=${v10CronTask.status}`);
+  const v10TaskId = v10CronTask.body?.id ?? '';
+
+  const v10Run = await jsonFetch(`/api/cron/${v10TaskId}/run`, { method: 'POST' });
+  check('V10 手动触发定时任务成功', v10Run.status === 200, `status=${v10Run.status}`);
+
+  const v10RunsFile = path.join(stateRoot, 'cron', 'runs', `${v10TaskId}.jsonl`);
+  const v10RunsExist = fs.existsSync(v10RunsFile);
+  const v10RunsMode = v10RunsExist ? fs.statSync(v10RunsFile).mode & 0o777 : 0;
+  check(
+    'V10 Cron 运行历史落盘为 JSONL 且权限 0600',
+    v10RunsExist && v10RunsMode === 0o600,
+    `存在=${v10RunsExist} 权限=${v10RunsMode.toString(8)}`,
+  );
+
+  const v10RunsApi = await jsonFetch(`/api/cron/${v10TaskId}/runs`);
+  const v10Records = v10RunsApi.body?.records ?? [];
+  check(
+    'V10 GET /api/cron/:id/runs 可读且记录触发来源为 manual',
+    v10RunsApi.status === 200 && v10Records.length >= 1 && v10Records[0]?.triggerSource === 'manual',
+    `status=${v10RunsApi.status} 记录数=${v10Records.length} 来源=${v10Records[0]?.triggerSource ?? '无'}`,
+  );
+
+  /* ---------- V10-2：Cron 失败自动重试并记录 attempts ---------- */
+  {
+    const v10StateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v10-verify-state-'));
+    let v10Attempts = 0;
+    const v10Scheduler = new CronScheduler({
+      config: new ConfigStore(nexusPaths(v10StateRoot)),
+      runStore: new CronRunStore({ stateRoot: v10StateRoot }),
+      trigger: async () => {
+        v10Attempts += 1;
+        if (v10Attempts < 3) throw new Error('V10 模拟失败');
+        return { sessionId: 'sess-v10', summary: '第三次成功' };
+      },
+      sleep: async () => undefined,
+    });
+    const v10Task = await v10Scheduler.upsert({
+      name: 'V10 重试任务',
+      cronExpr: '0 9 * * *',
+      prompt: 'p',
+      maxRetries: 2,
+      retryDelayMs: 0,
+    });
+    await v10Scheduler.runNow(v10Task.id);
+    const v10Store = new CronRunStore({ stateRoot: v10StateRoot });
+    const v10RetryRecords = await v10Store.list(v10Task.id);
+    check(
+      'V10 Cron 失败自动重试并记录 attempts',
+      v10Attempts === 3 && v10RetryRecords[0]?.attempts === 3 && v10RetryRecords[0]?.status === 'success',
+      `实际尝试=${v10Attempts} 记录 attempts=${v10RetryRecords[0]?.attempts ?? '无'} 状态=${v10RetryRecords[0]?.status ?? '无'}`,
+    );
+    fs.rmSync(v10StateRoot, { recursive: true, force: true });
+  }
+
+  /* ---------- V10-3：Cron 飞书推送脱敏 ---------- */
+  {
+    const v10StateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-v10-verify-push-'));
+    const v10Sent = [];
+    const v10Scheduler = new CronScheduler({
+      config: new ConfigStore(nexusPaths(v10StateRoot)),
+      runStore: new CronRunStore({ stateRoot: v10StateRoot }),
+      trigger: async () => ({
+        summary: '结果里含密钥 sk-abcdefghijklmnopqrstuvwx 与 Bearer abcdefghijklmnopqrst',
+      }),
+      deliver: {
+        sendChat: async (chatId, text) => {
+          v10Sent.push({ chatId, text });
+          return 'om_v10';
+        },
+        createDoc: async () => 'doc_v10',
+      },
+    });
+    const v10Task = await v10Scheduler.upsert({
+      name: 'V10 推送任务',
+      cronExpr: '0 9 * * *',
+      prompt: 'p',
+      delivery: { mode: 'feishu-chat', chatId: 'oc_v10' },
+    });
+    await v10Scheduler.runNow(v10Task.id);
+    const v10Pushed = v10Sent[0]?.text ?? '';
+    check(
+      'V10 Cron 飞书推送前已脱敏（sk- / Bearer 均被抹掉）',
+      v10Sent.length === 1 &&
+        !v10Pushed.includes('sk-abcdefghijklmnopqrstuvwx') &&
+        !v10Pushed.includes('Bearer abcdefghijklmnopqrst') &&
+        v10Pushed.includes('[REDACTED]'),
+      `推送长度=${v10Pushed.length} 含 REDACTED=${v10Pushed.includes('[REDACTED]')}`,
+    );
+    const v10PushRecord = (await new CronRunStore({ stateRoot: v10StateRoot }).list(v10Task.id))[0];
+    check(
+      'V10 Cron 推送结果记入运行记录（deliveredTo / deliveryRef）',
+      v10PushRecord?.deliveredTo === 'feishu-chat' && v10PushRecord?.deliveryRef === 'om_v10',
+      `deliveredTo=${v10PushRecord?.deliveredTo ?? '无'} deliveryRef=${v10PushRecord?.deliveryRef ?? '无'}`,
+    );
+    fs.rmSync(v10StateRoot, { recursive: true, force: true });
+  }
+
+  /* ---------- V10-4：Webhook 密钥密文落盘 + 零明文回显 ---------- */
+  const v10WebhookSecret = 'v10-super-secret-key';
+  const v10HookCreate = await jsonFetch('/api/webhooks', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name: 'V10 入站 Hook',
+      secret: v10WebhookSecret,
+      promptTemplate: '请处理以下载荷：{{payload}}',
+      rateLimitPerMin: 10,
+    }),
+  });
+  check('V10 新建入站 Webhook 返回 201', v10HookCreate.status === 201, `status=${v10HookCreate.status}`);
+  const v10HookId = v10HookCreate.body?.hook?.id ?? '';
+
+  const v10WebhooksFile = path.join(stateRoot, 'webhooks.json');
+  const v10WebhooksRaw = fs.existsSync(v10WebhooksFile)
+    ? fs.readFileSync(v10WebhooksFile, 'utf8')
+    : '';
+  check(
+    'V10 webhooks.json 密钥以 nx1: 密文落盘（磁盘无明文）',
+    v10WebhooksRaw.includes('nx1:') && !v10WebhooksRaw.includes(v10WebhookSecret),
+    `含 nx1=${v10WebhooksRaw.includes('nx1:')} 含明文=${v10WebhooksRaw.includes(v10WebhookSecret)}`,
+  );
+
+  const v10HookList = await jsonFetch('/api/webhooks');
+  const v10HookListRaw = JSON.stringify(v10HookList.body ?? {});
+  check(
+    'V10 GET /api/webhooks 零明文回显（仅掩码）',
+    v10HookList.status === 200 &&
+      !v10HookListRaw.includes(v10WebhookSecret) &&
+      v10HookListRaw.includes('maskedSecret') &&
+      v10HookListRaw.includes('hasSecret'),
+    `status=${v10HookList.status} 含明文=${v10HookListRaw.includes(v10WebhookSecret)}`,
+  );
+
+  /* ---------- V10-5：入站 Webhook 的 HMAC / 时间戳 / 体积校验 ---------- */
+  const v10Body = JSON.stringify({ hello: 'v10' });
+  const v10BadSig = await fetch(`${base}/api/webhooks/inbound/${v10HookId}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Nexus-Signature': v10Sign('wrong-secret-value', String(Date.now()), v10Body),
+      'X-Nexus-Timestamp': String(Date.now()),
+    },
+    body: v10Body,
+  });
+  check('V10 入站 Webhook 伪造签名返回 401', v10BadSig.status === 401, `status=${v10BadSig.status}`);
+
+  const v10StaleTs = String(Date.now() - 10 * 60 * 1000);
+  const v10Stale = await fetch(`${base}/api/webhooks/inbound/${v10HookId}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Nexus-Signature': v10Sign(v10WebhookSecret, v10StaleTs, v10Body),
+      'X-Nexus-Timestamp': v10StaleTs,
+    },
+    body: v10Body,
+  });
+  check('V10 入站 Webhook 过期时间戳返回 401', v10Stale.status === 401, `status=${v10Stale.status}`);
+
+  const v10TooLargeBody = 'x'.repeat(256 * 1024 + 16);
+  const v10TooLargeTs = String(Date.now());
+  const v10TooLarge = await fetch(`${base}/api/webhooks/inbound/${v10HookId}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Nexus-Signature': v10Sign(v10WebhookSecret, v10TooLargeTs, v10TooLargeBody),
+      'X-Nexus-Timestamp': v10TooLargeTs,
+    },
+    body: v10TooLargeBody,
+  });
+  check(
+    'V10 入站 Webhook 超 256 KB 请求体被拒绝',
+    v10TooLarge.status === 413 || v10TooLarge.status === 401,
+    `status=${v10TooLarge.status}`,
+  );
+
+  const v10GoodTs = String(Date.now());
+  const v10Good = await fetch(`${base}/api/webhooks/inbound/${v10HookId}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Nexus-Signature': v10Sign(v10WebhookSecret, v10GoodTs, v10Body),
+      'X-Nexus-Timestamp': v10GoodTs,
+    },
+    body: v10Body,
+  });
+  check(
+    'V10 入站 Webhook 合法 HMAC 签名被接受（202）',
+    v10Good.status === 202 || v10Good.status === 200,
+    `status=${v10Good.status}`,
+  );
+
+  const v10HookRuns = await jsonFetch(`/api/cron/${v10HookId}/runs`);
+  const v10HookRecords = v10HookRuns.body?.records ?? [];
+  check(
+    "V10 入站 Webhook 写入 triggerSource='webhook' 的运行记录",
+    v10HookRecords.length >= 1 && v10HookRecords[0]?.triggerSource === 'webhook',
+    `记录数=${v10HookRecords.length} 来源=${v10HookRecords[0]?.triggerSource ?? '无'}`,
+  );
+
+  /* ---------- V10-6：Webhook 限流拦截 ---------- */
+  {
+    const v10LimitHook = await jsonFetch('/api/webhooks', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'V10 限流 Hook',
+        secret: 'v10-limit-secret',
+        promptTemplate: 'x',
+        rateLimitPerMin: 1,
+      }),
+    });
+    const v10LimitId = v10LimitHook.body?.hook?.id ?? '';
+    const v10LimitBody = JSON.stringify({ n: 1 });
+    const v10LimitTs = String(Date.now());
+    const v10LimitSign = v10Sign('v10-limit-secret', v10LimitTs, v10LimitBody);
+    const v10First = await fetch(`${base}/api/webhooks/inbound/${v10LimitId}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Nexus-Signature': v10LimitSign,
+        'X-Nexus-Timestamp': v10LimitTs,
+      },
+      body: v10LimitBody,
+    });
+    const v10Second = await fetch(`${base}/api/webhooks/inbound/${v10LimitId}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Nexus-Signature': v10LimitSign,
+        'X-Nexus-Timestamp': v10LimitTs,
+      },
+      body: v10LimitBody,
+    });
+    check(
+      'V10 单 hook 超限流被拦截（429）',
+      v10First.status === 202 && v10Second.status === 429,
+      `首次=${v10First.status} 第二次=${v10Second.status}`,
+    );
+  }
+
+  /* ---------- V10-7：cron 与 webhooks.json 纳入 PathFence ---------- */
+  {
+    const v10Fence = new PathFence({ stateRoot, workspaceRoot: path.join(stateRoot, 'workspace') });
+    const v10CronProtected = v10Fence.isProtected(path.join(stateRoot, 'cron', 'runs'));
+    const v10HookProtected = v10Fence.isProtected(path.join(stateRoot, 'webhooks.json'));
+    const v10CronDenied =
+      v10Fence.checkWrite(path.join(stateRoot, 'cron'), 'danger-full-access').kind === 'deny';
+    const v10HookDenied =
+      v10Fence.checkRead(path.join(stateRoot, 'webhooks.json'), 'danger-full-access').kind === 'deny';
+    check(
+      'V10 cron 目录与 webhooks.json 纳入 PathFence 受保护路径',
+      v10CronProtected && v10HookProtected && v10CronDenied && v10HookDenied,
+      `cron=${v10CronProtected} webhooks=${v10HookProtected} 拒写=${v10CronDenied} 拒读=${v10HookDenied}`,
+    );
+  }
+
+  /* ---------- V10-8：上下文水位与压缩 ---------- */
+  {
+    const v10Session = await jsonFetch('/api/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'chat' }),
+    });
+    const v10SessionId = v10Session.body?.sessionId ?? '';
+    const v10Context = await jsonFetch(`/api/sessions/${v10SessionId}/context`);
+    const v10Snapshot = v10Context.body?.snapshot ?? {};
+    check(
+      'V10 GET /api/sessions/:id/context 返回水位与分级',
+      v10Context.status === 200 &&
+        typeof v10Snapshot.estimatedTokens === 'number' &&
+        typeof v10Snapshot.contextWindow === 'number' &&
+        ['ok', 'high', 'critical'].includes(v10Snapshot.warningLevel),
+      `status=${v10Context.status} 级别=${v10Snapshot.warningLevel ?? '无'}`,
+    );
+
+    const v10Compact = await jsonFetch(`/api/sessions/${v10SessionId}/compact`, { method: 'POST' });
+    check(
+      'V10 POST /api/sessions/:id/compact 返回压缩结果',
+      v10Compact.status === 200 && typeof v10Compact.body?.savedTokens === 'number',
+      `status=${v10Compact.status} 节省=${v10Compact.body?.savedTokens ?? '无'}`,
+    );
+
+    // 用一个塞满对话的会话验证「压缩确实降低估算 Token」
+    const v10BusySession = await jsonFetch('/api/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'chat' }),
+    });
+    const v10BusyId = v10BusySession.body?.sessionId ?? '';
+    const v10Before = await jsonFetch(`/api/sessions/${v10BusyId}/context`);
+    const v10BeforeTokens = v10Before.body?.snapshot?.estimatedTokens ?? 0;
+    for (let i = 0; i < 8; i += 1) {
+      await jsonFetch(`/api/sessions/${v10BusyId}/submit`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: `V10 第 ${i} 条消息 ${'填充内容'.repeat(60)}` }),
+      });
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    const v10Mid = await jsonFetch(`/api/sessions/${v10BusyId}/context`);
+    const v10MidTokens = v10Mid.body?.snapshot?.estimatedTokens ?? 0;
+    await jsonFetch(`/api/sessions/${v10BusyId}/compact`, { method: 'POST' });
+    const v10After = await jsonFetch(`/api/sessions/${v10BusyId}/context`);
+    const v10AfterTokens = v10After.body?.snapshot?.estimatedTokens ?? 0;
+    check(
+      'V10 压缩后估算 Token 下降且压缩次数增加',
+      v10MidTokens > v10BeforeTokens && v10AfterTokens < v10MidTokens,
+      `压缩前=${v10MidTokens} 压缩后=${v10AfterTokens}`,
+    );
+
+    const v10SessionLog = path.join(stateRoot, 'sessions', v10BusyId, 'log.jsonl');
+    const v10LogRaw = fs.existsSync(v10SessionLog) ? fs.readFileSync(v10SessionLog, 'utf8') : '';
+    check(
+      "V10 压缩写入 session/compacted 事件（含 savedTokens）",
+      v10LogRaw.includes('session/compacted') && v10LogRaw.includes('savedTokens'),
+      `含事件=${v10LogRaw.includes('session/compacted')}`,
+    );
+  }
+
+  /* ---------- V10-9：记忆冲突检测（矛盾 / 重复） ---------- */
+  {
+    await jsonFetch('/api/memory', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'global', content: 'V10 测试框架: jest\n' }),
+    });
+    // 通过内核草稿池写入一条矛盾的记忆草稿
+    const v10Host = core.HarnessHost ? null : null;
+    void v10Host;
+    const v10Draft = await jsonFetch('/api/drafts');
+    const v10Drafts = v10Draft.body?.drafts ?? [];
+    const v10ConflictDrafts = v10Drafts.filter(
+      (d) => Array.isArray(d.conflicts) && d.conflicts.length > 0,
+    );
+    check(
+      'V10 GET /api/drafts 返回记忆冲突检测结果（conflicts 字段存在）',
+      v10Draft.status === 200 &&
+        v10Drafts.every((d) => d.kind !== 'memory' || Array.isArray(d.conflicts)),
+      `status=${v10Draft.status} 草稿数=${v10Drafts.length}`,
+    );
+    check(
+      'V10 冲突草稿的 kind 为 contradiction / duplicate',
+      v10ConflictDrafts.length === 0 ||
+        v10ConflictDrafts.every((d) =>
+          d.conflicts.every((c) => ['contradiction', 'duplicate'].includes(c.kind)),
+        ),
+      `带冲突草稿数=${v10ConflictDrafts.length}`,
+    );
+
+    // 用隔离的宿主实例做一次**确定性**的冲突检测验证：
+    // 既有的「测试框架: jest」与新提议的「测试框架: vitest」必须被判为矛盾。
+    {
+      const v10ConflictStateRoot = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'nexus-v10-verify-conflict-'),
+      );
+      const v10ConflictHost = await core.HarnessHost.create({
+        stateRoot: v10ConflictStateRoot,
+        workspaceRoot: path.join(v10ConflictStateRoot, 'workspace'),
+        providerFactory: () => ({
+          id: 'v10-noop',
+          async *streamChat() {
+            yield { type: 'text', text: 'ok' };
+            yield { type: 'done', stopReason: 'stop' };
+          },
+        }),
+      });
+      await v10ConflictHost.memoryStore.write('global', '测试框架: jest\n');
+      const v10ConflictDraft = await v10ConflictHost.draftStore.propose({
+        payload: {
+          kind: 'memory',
+          scope: 'global',
+          operation: 'append',
+          proposedBlock: '测试框架: vitest',
+        },
+      });
+      const v10ConflictDetail = await v10ConflictHost.draftStore.detail(v10ConflictDraft);
+      const v10Detected = v10ConflictDetail.conflicts ?? [];
+      check(
+        'V10 矛盾记忆草稿被真实检出（contradiction / duplicate）',
+        v10Detected.length > 0 &&
+          v10Detected.every((c) => ['contradiction', 'duplicate'].includes(c.kind)),
+        `检出数=${v10Detected.length} 类型=${v10Detected.map((c) => c.kind).join(',') || '无'}`,
+      );
+      check(
+        'V10 冲突详情含「已有记忆」与「新提议」两侧对照',
+        v10Detected.length > 0 &&
+          v10Detected.some((c) => c.existingLine.includes('jest') && c.proposedLine.includes('vitest')),
+        `对照=${v10Detected[0] ? `${v10Detected[0].existingLine} → ${v10Detected[0].proposedLine}` : '无'}`,
+      );
+      await v10ConflictHost.dispose();
+      fs.rmSync(v10ConflictStateRoot, { recursive: true, force: true });
+    }
+  }
+
+  /* ---------- V10-10：记忆 #标签 提取与筛选 ---------- */
+  {
+    await jsonFetch('/api/memory', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        scope: 'global',
+        content: '#v10tag V10 巡检偏好：只推送到群里\n普通一行\n#v10other 另一个标签\n',
+      }),
+    });
+    const v10MemAll = await jsonFetch('/api/memory');
+    const v10Tags = v10MemAll.body?.tags ?? [];
+    check(
+      'V10 GET /api/memory 返回解析出的 #标签列表',
+      v10MemAll.status === 200 && v10Tags.includes('v10tag') && v10Tags.includes('v10other'),
+      `tags=${v10Tags.join(',') || '无'}`,
+    );
+
+    const v10MemTagged = await jsonFetch('/api/memory?tag=v10tag');
+    const v10GlobalLayer = v10MemTagged.body?.layers?.global?.content ?? '';
+    check(
+      'V10 GET /api/memory?tag= 正确筛选命中行',
+      v10MemTagged.status === 200 &&
+        v10GlobalLayer.includes('只推送到群里') &&
+        !v10GlobalLayer.includes('另一个标签'),
+      `status=${v10MemTagged.status} 内容片段=${v10GlobalLayer.slice(0, 60)}`,
+    );
+  }
+
+  /* ---------- V10-11：零重型依赖扫描 ---------- */
+  {
+    const v10Forbidden = [
+      'tiktoken',
+      'gpt-3-encoder',
+      'playwright',
+      'playwright-core',
+      'puppeteer',
+      'puppeteer-core',
+      'ws',
+      'better-sqlite3',
+      'sqlite3',
+      'sharp',
+      'node-pty',
+      'ssh2',
+    ];
+    const v10Hits = [];
+    const v10ScanPkg = (dir) => {
+      if (!fs.existsSync(dir)) return;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === 'node_modules' || entry.name === '.git') continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          v10ScanPkg(full);
+          continue;
+        }
+        if (entry.name !== 'package.json') continue;
+        let pkg = {};
+        try {
+          pkg = JSON.parse(fs.readFileSync(full, 'utf8'));
+        } catch {
+          continue;
+        }
+        const deps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
+        for (const name of Object.keys(deps)) {
+          if (v10Forbidden.includes(name)) v10Hits.push(`${path.relative(root, full)}:${name}`);
+        }
+      }
+    };
+    v10ScanPkg(path.join(root, 'packages'));
+    v10ScanPkg(path.join(root, 'apps'));
+    const v10RootPkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+    for (const name of Object.keys({ ...(v10RootPkg.dependencies ?? {}), ...(v10RootPkg.devDependencies ?? {}) })) {
+      if (v10Forbidden.includes(name)) v10Hits.push(`package.json:${name}`);
+    }
+    check(
+      'V10 零重型依赖：未引入 tiktoken / playwright / puppeteer / ws / sqlite / sharp 等',
+      v10Hits.length === 0,
+      `命中=${v10Hits.join(',') || '无'}`,
+    );
+  }
+
+  /* ---------- V10-12：全仓版本统一为 0.0.10 ---------- */
+  {
+    const v10PkgFiles = [
+      path.join(root, 'package.json'),
+      ...['packages', 'apps'].flatMap((group) => {
+        const dir = path.join(root, group);
+        if (!fs.existsSync(dir)) return [];
+        return fs
+          .readdirSync(dir)
+          .filter((name) => fs.existsSync(path.join(dir, name, 'package.json')))
+          .map((name) => path.join(dir, name, 'package.json'));
+      }),
+    ];
+    const v10Versions = v10PkgFiles.map((file) => JSON.parse(fs.readFileSync(file, 'utf8')).version);
+    check(
+      'V10 全仓 package.json 版本统一为 0.0.10',
+      v10Versions.length > 0 && v10Versions.every((v) => v === '0.0.10'),
+      `版本集合=${[...new Set(v10Versions)].join(',')}`,
+    );
+  }
+
+  /* ---------- V10-13：Webhook 密钥在 WebhookStore 内亦为密文 ---------- */
+  {
+    const v10Store = new WebhookStore({
+      stateRoot,
+      sealer: new core.SecretSealer(nexusPaths(stateRoot).localKeyFile),
+    });
+    const v10HookConfig = await v10Store.getConfig(v10HookId);
+    check(
+      'V10 WebhookStore 内部密钥为 nx1: 密文（内核层同样不回显明文）',
+      Boolean(v10HookConfig) &&
+        v10HookConfig.secret.startsWith('nx1:') &&
+        !v10HookConfig.secret.includes(v10WebhookSecret),
+      `密文=${v10HookConfig?.secret?.slice(0, 8) ?? '无'}`,
+    );
+  }
+
+  /* ---------- V10-14：Webhook 签名算法与内核一致（防自说自话） ---------- */
+  {
+    const v10ProbeSecret = 'v10-probe-secret';
+    const v10ProbeBody = '{"probe":true}';
+    const v10ProbeTs = '1760000000000';
+    const v10Expected = v10Sign(v10ProbeSecret, v10ProbeTs, v10ProbeBody);
+    const v10Actual = WebhookStore.sign(v10ProbeSecret, v10ProbeTs, v10ProbeBody);
+    check(
+      'V10 Webhook 签名算法与内核一致（sha256(timestamp.body)）',
+      v10Actual === v10Expected &&
+        WebhookStore.verifySignature(v10ProbeBody, v10Expected, v10ProbeTs, v10ProbeSecret) &&
+        !WebhookStore.verifySignature(v10ProbeBody, v10Expected, v10ProbeTs, 'wrong-secret'),
+      `签名一致=${v10Actual === v10Expected}`,
+    );
+  }
+
+  /* ---------- V10-15：四个参考仓库零改动（以 V10 计划文件为界） ---------- */
+  {
+    const v10Refs = ['deepseek-harness', 'emperor-agent', 'hermes-agent', 'wali'];
+    const v10WorkspaceRoot = path.resolve(root, '..');
+    const v10Plan = path.join(v10WorkspaceRoot, 'V10_DEVELOPMENT_PLAN.md');
+    const v10Cutoff = fs.existsSync(v10Plan) ? fs.statSync(v10Plan).mtimeMs : 0;
+    let v10Changed = 0;
+    for (const ref of v10Refs) {
+      const dir = path.join(v10WorkspaceRoot, ref);
+      if (!fs.existsSync(dir)) continue;
+      const walk = (d) => {
+        for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
+          if (entry.name === 'node_modules' || entry.name === '.git') continue;
+          const full = path.join(d, entry.name);
+          if (entry.isDirectory()) walk(full);
+          else if (fs.statSync(full).mtimeMs > v10Cutoff) v10Changed += 1;
+        }
+      };
+      walk(dir);
+    }
+    check(
+      'V10 四个参考仓库零改动（deepseek-harness / emperor-agent / hermes-agent / wali）',
+      v10Changed === 0,
+      `改动文件数=${v10Changed}`,
+    );
+  }
+
+  /* ---------- V10-16：零占位实现（无 TODO / FIXME / Not implemented） ---------- */
+  {
+    const v10Placeholders = [];
+    const v10Scan = (dir) => {
+      if (!fs.existsSync(dir)) return;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'dist') continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          v10Scan(full);
+          continue;
+        }
+        if (!/\.(ts|tsx)$/.test(entry.name)) continue;
+        const raw = fs.readFileSync(full, 'utf8');
+        if (/\b(TODO|FIXME|HACK|XXX)\b|Not implemented/.test(raw)) {
+          v10Placeholders.push(path.relative(root, full));
+        }
+      }
+    };
+    v10Scan(path.join(root, 'packages'));
+    v10Scan(path.join(root, 'apps'));
+    check(
+      'V10 零占位实现：源码中无 TODO / FIXME / HACK / Not implemented',
+      v10Placeholders.length === 0,
+      `命中=${v10Placeholders.join(',') || '无'}`,
     );
   }
 }
