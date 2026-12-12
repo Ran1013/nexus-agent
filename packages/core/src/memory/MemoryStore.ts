@@ -57,6 +57,7 @@ async function writeFileAtomic(file: string, content: string, mode?: number): Pr
  * 回滚走同一条写路径，因此回滚前的当前状态同样会被备份。
  */
 export class MemoryStore {
+  private static snapshotSeq = 0;
   readonly stateRoot: string;
   readonly paths: NexusPaths;
 
@@ -155,8 +156,9 @@ export class MemoryStore {
     const dir = this.versionsDir(scope, workspaceRoot);
     await fsp.mkdir(dir, { recursive: true });
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const seq = String((MemoryStore.snapshotSeq += 1)).padStart(6, '0');
     const rand = randomBytes(3).toString('hex');
-    const versionId = `${stamp}-${rand}`;
+    const versionId = `${stamp}-${seq}-${rand}`;
     await fsp.writeFile(path.join(dir, `${versionId}.md`), content, 'utf8');
     await this.pruneVersions(dir);
     return versionId;

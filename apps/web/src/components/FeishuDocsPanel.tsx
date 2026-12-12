@@ -103,17 +103,7 @@ export function FeishuDocsPanelContent({
         </div>
       ) : null}
 
-      <div className="flex items-center gap-2">
-        <input
-          className="input flex-1"
-          placeholder="输入本地附件 ID（att_YYYYMM_xxxxxxxxxxxx）并导出为飞书云文档…"
-          onChange={(event) => {
-            const value = event.target.value.trim();
-            if (value) onExport?.(value);
-          }}
-        />
-        <Upload size={14} />
-      </div>
+      <ExportAttachmentBar busy={busy} onExport={onExport} />
 
       {importedAttachmentId ? (
         <p className="text-[11px] muted">已导入为本地附件：{importedAttachmentId}</p>
@@ -202,5 +192,47 @@ export function FeishuDocsPanel() {
       onImport={(token) => void importDoc(token)}
       onExport={(attachmentId) => void exportDoc(attachmentId)}
     />
+  );
+}
+
+/** 附件导出输入条（点击按钮触发，避免逐字输入误发请求）。 */
+function ExportAttachmentBar({
+  busy,
+  onExport,
+}: {
+  busy: boolean;
+  onExport?: (attachmentId: string) => void;
+}) {
+  const [attachmentId, setAttachmentId] = useState('');
+  const submit = () => {
+    const trimmed = attachmentId.trim();
+    if (!trimmed || busy) return;
+    onExport?.(trimmed);
+  };
+  return (
+    <div className="flex items-center gap-2">
+      <input
+        className="input flex-1"
+        placeholder="输入本地附件 ID（att_YYYYMM_xxxxxxxxxxxx）并导出为飞书云文档…"
+        value={attachmentId}
+        onChange={(event) => setAttachmentId(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            submit();
+          }
+        }}
+      />
+      <button
+        type="button"
+        className="btn shrink-0"
+        disabled={busy || !attachmentId.trim()}
+        onClick={submit}
+        title="导出为飞书云文档"
+      >
+        <Upload size={13} />
+        导出
+      </button>
+    </div>
   );
 }

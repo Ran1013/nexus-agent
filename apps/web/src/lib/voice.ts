@@ -118,9 +118,17 @@ function defaultEnvironment(): VoiceEnvironment {
           return recognition;
         }
       : undefined,
-    speechSynthesis: hasWindow && 'speechSynthesis' in window
-      ? (window.speechSynthesis as unknown as SpeechSynthesisHandle)
-      : null,
+    speechSynthesis:
+      hasWindow && 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined'
+        ? {
+            speak: (text: string) => {
+              window.speechSynthesis.speak(new SpeechSynthesisUtterance(text));
+            },
+            cancel: () => {
+              window.speechSynthesis.cancel();
+            },
+          }
+        : null,
     play: hasWindow
       ? async (blob: Blob) => {
           const url = URL.createObjectURL(blob);
