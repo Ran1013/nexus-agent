@@ -23,6 +23,11 @@ import type {
   KnowledgeSyncResult,
   FeishuDocContent,
   FeishuDocListResponse,
+  BrowserConfig,
+  BrowserStatus,
+  BrowserStatusResponse,
+  SubagentRecord,
+  SubagentEventsResponse,
 } from '@nexus/protocol';
 
 export interface MemoryOverview {
@@ -463,6 +468,69 @@ export class NexusClient {
   searchSessions(query: string, limit = 10): Promise<{ hits: SessionSearchHit[] }> {
     const params = new URLSearchParams({ q: query, limit: String(limit) });
     return this.request(`/api/sessions/search?${params.toString()}`);
+  }
+
+
+  /* --------------------------- V9 浏览器与子任务 --------------------------- */
+
+  /** V9：读取浏览器配置与运行态。 */
+  browserConfig(): Promise<BrowserStatusResponse> {
+    return this.request('/api/browser/config');
+  }
+
+  /** V9：更新浏览器配置。 */
+  updateBrowserConfig(body: Partial<BrowserConfig>): Promise<BrowserStatusResponse> {
+    return this.request('/api/browser/config', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    });
+  }
+
+  /** V9：探测浏览器可用性。 */
+  probeBrowser(): Promise<{ ok: boolean; detail: string }> {
+    return this.request('/api/browser/probe', { method: 'POST', body: JSON.stringify({}) });
+  }
+
+  /** V9：停止浏览器会话。 */
+  stopBrowser(): Promise<{ ok: boolean; status: BrowserStatus }> {
+    return this.request('/api/browser/stop', { method: 'POST', body: JSON.stringify({}) });
+  }
+
+  /** V9：列出会话的全部子任务。 */
+  listSubagents(sessionId: string): Promise<{ subagents: SubagentRecord[] }> {
+    return this.request(`/api/sessions/${encodeURIComponent(sessionId)}/subagents`);
+  }
+
+  /** V9：读取子任务事件日志。 */
+  subagentEvents(
+    sessionId: string,
+    subSessionId: string,
+  ): Promise<SubagentEventsResponse> {
+    return this.request(
+      `/api/sessions/${encodeURIComponent(sessionId)}/subagents/${encodeURIComponent(subSessionId)}/events`,
+    );
+  }
+
+  /** V9：取消单个运行中的子任务。 */
+  cancelSubagent(
+    sessionId: string,
+    subSessionId: string,
+  ): Promise<{ ok: boolean; message: string }> {
+    return this.request(
+      `/api/sessions/${encodeURIComponent(sessionId)}/subagents/${encodeURIComponent(subSessionId)}/cancel`,
+      { method: 'POST', body: JSON.stringify({}) },
+    );
+  }
+
+  /** V9：安全清理子任务的 worktree。 */
+  cleanupSubagentWorktree(
+    sessionId: string,
+    subSessionId: string,
+  ): Promise<{ ok: boolean; message: string }> {
+    return this.request(
+      `/api/sessions/${encodeURIComponent(sessionId)}/subagents/${encodeURIComponent(subSessionId)}/worktree`,
+      { method: 'DELETE' },
+    );
   }
 
   /** 订阅会话 SSE 事件流。 */

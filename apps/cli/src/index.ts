@@ -752,6 +752,131 @@ async function main(): Promise<void> {
       console.log(chalk.green(`已删除知识库集合：${id}`));
     });
 
+  /* --------------------------- V9 浏览器与子任务 --------------------------- */
+
+  const browser = program.command('browser').description('纯 TS 浏览器自动化（CDP）管理');
+  browser
+    .command('status')
+    .description('查看浏览器配置与运行态')
+    .action(async () => {
+      const client = await connect();
+      const { config, status } = await client.browserConfig();
+      console.log(
+        chalk.bold('浏览器配置：') +
+          `\n  总开关：${config.enabled ? '已开启' : '已关闭'}` +
+          `\n  连接模式：${config.mode}` +
+          `\n  允许本机地址：${config.allowLocalhost ? '是' : '否'}` +
+          `\n  CDP 地址：${config.cdpUrl ?? '（未配置）'}`,
+      );
+      console.log(
+        chalk.bold('运行态：') +
+          `\n  是否运行：${status.running ? '是' : '否'}` +
+          `\n  实际 CDP：${status.cdpUrl ?? '（无）'}` +
+          `\n  浏览器路径：${status.executablePath ?? '（未探测）'}` +
+          `\n  最近错误：${status.lastError ?? '（无）'}`,
+      );
+    });
+  browser
+    .command('enable')
+    .description('开启浏览器自动化')
+    .option('--mode <mode>', '连接模式：isolated 或 attach')
+    .option('--cdp-url <url>', 'attach 模式的回环调试地址')
+    .option('--allow-localhost', '允许导航到 localhost / 127.0.0.1 / ::1')
+    .action(
+      async (options: { mode?: string; cdpUrl?: string; allowLocalhost?: boolean }) => {
+        const client = await connect();
+        const patch: Record<string, unknown> = { enabled: true };
+        if (options.mode) patch['mode'] = options.mode;
+        if (options.cdpUrl) patch['cdpUrl'] = options.cdpUrl;
+        if (options.allowLocalhost) patch['allowLocalhost'] = true;
+        const { config } = await client.updateBrowserConfig(patch);
+        console.log(chalk.green(`浏览器自动化已开启（模式：${config.mode}）。`));
+      },
+    );
+  browser
+    .command('disable')
+    .description('关闭浏览器自动化')
+    .action(async () => {
+      const client = await connect();
+      await client.updateBrowserConfig({ enabled: false });
+      console.log(chalk.green('浏览器自动化已关闭。'));
+    });
+  browser
+    .command('stop')
+    .description('停止当前浏览器会话')
+    .action(async () => {
+      const client = await connect();
+      const result = await client.stopBrowser();
+      console.log(chalk.green(result.status.running ? '浏览器会话仍在运行。' : '浏览器会话已停止。'));
+    });
+  browser
+    .command('probe')
+    .description('探测本机浏览器 / 调试端口是否可用')
+    .action(async () => {
+      const client = await connect();
+      const probe = await client.probeBrowser();
+      console.log(probe.ok ? chalk.green(`可用：${probe.detail}`) : chalk.yellow(`不可用：${probe.detail}`));
+    });
+
+  const subagents = program.command('subagents').description('后台并行子任务看板');
+  subagents
+    .command('list')
+    .description('列出会话的子任务')
+    .requiredOption('--session <id>', '会话 id')
+    .action(async (options: { session: string }) => {
+      const client = await connect();
+      const { subagents: records } = await client.listSubagents(options.session);
+      if (records.length === 0) {
+        console.log(chalk.yellow('该会话还没有子任务记录。'));
+        return;
+      }
+      for (const record of records) {
+        console.log(
+          chalk.bold(`[${record.status}] ${record.role}`) +
+            `\n  子任务 id：${record.subSessionId}` +
+            `\n  模式：${record.mode}${record.background ? '（后台）' : ''}` +
+            `\n  最新步骤：${record.latestStep || '（无）'}` +
+            `\n  摘要：${record.summary.slice(0, 200) || '（暂无）'}`,
+        );
+      }
+    });
+  subagents
+    .command('logs')
+    .description('查看子任务的事件日志')
+    .requiredOption('--session <id>', '会话 id')
+    .requiredOption('--sub <subSessionId>', '子任务 id')
+    .action(async (options: { session: string; sub: string }) => {
+      const client = await connect();
+      const { events } = await client.subagentEvents(options.session, options.sub);
+      if (events.length === 0) {
+        console.log(chalk.yellow('该子任务还没有事件日志。'));
+        return;
+      }
+      for (const event of events) {
+        console.log(chalk.dim(`[${event.step}] ${event.timestamp}`) + ` ${event.message}`);
+      }
+    });
+  subagents
+    .command('cancel')
+    .description('取消一个运行中的子任务')
+    .requiredOption('--session <id>', '会话 id')
+    .requiredOption('--sub <subSessionId>', '子任务 id')
+    .action(async (options: { session: string; sub: string }) => {
+      const client = await connect();
+      const result = await client.cancelSubagent(options.session, options.sub);
+      console.log(result.ok ? chalk.green('子任务已取消。') : chalk.yellow(result.message));
+    });
+  subagents
+    .command('cleanup')
+    .description('安全清理子任务的 worktree')
+    .requiredOption('--session <id>', '会话 id')
+    .requiredOption('--sub <subSessionId>', '子任务 id')
+    .action(async (options: { session: string; sub: string }) => {
+      const client = await connect();
+      const result = await client.cleanupSubagentWorktree(options.session, options.sub);
+      console.log(result.ok ? chalk.green(result.message) : chalk.yellow(result.message));
+    });
+
   const model = program.command('model').description('模型提供商管理');
   model
     .command('list')

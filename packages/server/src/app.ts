@@ -4,6 +4,7 @@ import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
 import {
   ApprovalDecisionRequestSchema,
+  BrowserConfigRequestSchema,
   CheckpointStoreStatusSchema,
   CreateSessionRequestSchema,
   CronUpsertSchema,
@@ -786,6 +787,67 @@ export function createApp(options: AppOptions): Hono {
     const body = FeishuDocExportRequestSchema.parse(await c.req.json().catch(() => ({})));
     const result = await host.feishuDocs.exportAttachment(body.attachmentId, body.title);
     return c.json(result);
+  });
+
+  /* --------------------------- V9 浏览器自动化 --------------------------- */
+
+  /** 读取浏览器配置与运行态。 */
+  app.get('/api/browser/config', (c) => {
+    return c.json({
+      config: host.config.readBrowserConfig(),
+      status: host.browser.getStatus(),
+    });
+  });
+
+  /** 更新浏览器配置（cdpUrl 仅允许回环地址，非法直接 400）。 */
+  app.put('/api/browser/config', async (c) => {
+    const body = BrowserConfigRequestSchema.parse(await c.req.json().catch(() => ({})));
+    const config = host.config.writeBrowserConfig(body);
+    return c.json({ config, status: host.browser.getStatus() });
+  });
+
+  /** 探测浏览器可用性（不真正拉起实例）。 */
+  app.post('/api/browser/probe', async (c) => {
+    const probe = await host.browser.probe();
+    return c.json(probe);
+  });
+
+  /** 停止浏览器会话（关闭进程、断开连接）。 */
+  app.post('/api/browser/stop', async (c) => {
+    await host.browser.stop();
+    return c.json({ ok: true, status: host.browser.getStatus() });
+  });
+
+  /* --------------------------- V9 子任务看板 --------------------------- */
+
+  /** 列出某个会话的全部子任务。 */
+  app.get('/api/sessions/:id/subagents', async (c) => {
+    const subagents = await host.subagents.listSubagents(c.req.param('id'));
+    return c.json({ subagents });
+  });
+
+  /** 读取某个子任务的事件日志。 */
+  app.get('/api/sessions/:id/subagents/:subId/events', async (c) => {
+    const events = await host.subagents.readSubagentEvents(
+      c.req.param('id'),
+      c.req.param('subId'),
+    );
+    return c.json({ subSessionId: c.req.param('subId'), events });
+  });
+
+  /** 取消单个运行中的子任务。 */
+  app.post('/api/sessions/:id/subagents/:subId/cancel', async (c) => {
+    const ok = host.subagents.cancel(c.req.param('id'), c.req.param('subId'));
+    return c.json({ ok, message: ok ? '已取消子任务' : '未找到运行中的子任务' });
+  });
+
+  /** 安全清理子任务的 worktree。 */
+  app.delete('/api/sessions/:id/subagents/:subId/worktree', async (c) => {
+    const result = await host.subagents.cleanupWorktree(
+      c.req.param('id'),
+      c.req.param('subId'),
+    );
+    return c.json(result, result.ok ? 200 : 400);
   });
 
   /* --------------------------- V7 离线知识库 --------------------------- */
