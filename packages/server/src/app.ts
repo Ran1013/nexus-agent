@@ -25,6 +25,8 @@ import {
   SubmitRequestSchema,
   ForkSessionRequestSchema,
   CreateKnowledgeCollectionRequestSchema,
+  FeishuDocImportRequestSchema,
+  FeishuDocExportRequestSchema,
   TestModelRequestSchema,
   WebToolsTestRequestSchema,
   WebToolsUpdateRequestSchema,
@@ -677,6 +679,39 @@ export function createApp(options: AppOptions): Hono {
       hasMore: result.hasMore,
       matches: result.matches ?? [],
     });
+  });
+
+  /* --------------------------- V8 飞书云文档 --------------------------- */
+
+  /** 列出飞书云空间文件。 */
+  app.get('/api/feishu/docs', async (c) => {
+    const folderToken = c.req.query('folderToken')?.trim();
+    const pageToken = c.req.query('pageToken')?.trim();
+    const listed = await host.feishuDocs.list({
+      ...(folderToken ? { folderToken } : {}),
+      ...(pageToken ? { pageToken } : {}),
+    });
+    return c.json(listed);
+  });
+
+  /** 读取飞书云文档正文（已解析为纯文本）。 */
+  app.get('/api/feishu/docs/:token', async (c) => {
+    const content = await host.feishuDocs.read(c.req.param('token'));
+    return c.json(content);
+  });
+
+  /** 把飞书云文档导入为本地附件。 */
+  app.post('/api/feishu/docs/import', async (c) => {
+    const body = FeishuDocImportRequestSchema.parse(await c.req.json().catch(() => ({})));
+    const ref = await host.feishuDocs.importToken(body.token, body.name);
+    return c.json(ref, 201);
+  });
+
+  /** 把本地附件导出为飞书云文档。 */
+  app.post('/api/feishu/docs/export', async (c) => {
+    const body = FeishuDocExportRequestSchema.parse(await c.req.json().catch(() => ({})));
+    const result = await host.feishuDocs.exportAttachment(body.attachmentId, body.title);
+    return c.json(result);
   });
 
   /* --------------------------- V7 离线知识库 --------------------------- */
