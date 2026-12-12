@@ -799,10 +799,19 @@ export function createApp(options: AppOptions): Hono {
     });
   });
 
-  /** 更新浏览器配置（cdpUrl 仅允许回环地址，非法直接 400）。 */
+  /** 更新浏览器配置（cdpUrl 仅允许回环地址，非法直接 400；关键连接项变更时重置旧实例）。 */
   app.put('/api/browser/config', async (c) => {
     const body = BrowserConfigRequestSchema.parse(await c.req.json().catch(() => ({})));
+    const prev = host.config.readBrowserConfig();
     const config = host.config.writeBrowserConfig(body);
+    if (
+      !config.enabled ||
+      config.mode !== prev.mode ||
+      config.cdpUrl !== prev.cdpUrl ||
+      config.executablePath !== prev.executablePath
+    ) {
+      await host.browser.stop();
+    }
     return c.json({ config, status: host.browser.getStatus() });
   });
 

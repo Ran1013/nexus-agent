@@ -269,20 +269,38 @@ export class SubagentManager {
     return dispatches;
   }
 
-  /** 取消单个运行中的子任务（不影响同批其他子任务与父会话）。 */
+  /** 取消单个运行中或排队中的子任务（严格校验父会话归属，不影响兄弟任务）。 */
   cancel(parentSessionId: string, subSessionId: string): boolean {
     const handle = this.running.get(subSessionId);
-    if (!handle) return false;
-    handle.controller.abort();
-    handle.loop?.cancel();
-    this.patchRecord(parentSessionId, subSessionId, {
-      status: 'cancelled',
-      error: '任务已被取消',
-      latestStep: '已取消',
-      finishedAt: new Date().toISOString(),
-    });
-    void this.persistIndex(parentSessionId);
-    return true;
+    if (handle) {
+      if (handle.parentSessionId !== parentSessionId) return false;
+      handle.controller.abort();
+      handle.loop?.cancel();
+      this.patchRecord(parentSessionId, subSessionId, {
+        status: 'cancelled',
+        error: '任务已被取消',
+        latestStep: '已取消',
+        finishedAt: new Date().toISOString(),
+      });
+      void this.persistIndex(parentSessionId);
+      return true;
+    }
+    const queuedIdx = this.queue.findIndex(
+      (item) => item.subSessionId === subSessionId && item.parent.id === parentSessionId,
+    );
+    if (queuedIdx >= 0) {
+      const [removed] = this.queue.splice(queuedIdx, 1);
+      removed?.controller.abort();
+      this.patchRecord(parentSessionId, subSessionId, {
+        status: 'cancelled',
+        error: '任务已被取消',
+        latestStep: '已取消',
+        finishedAt: new Date().toISOString(),
+      });
+      void this.persistIndex(parentSessionId);
+      return true;
+    }
+    return false;
   }
 
   /** 取消全部运行中的子任务（守护进程退出时调用）。 */
@@ -557,6 +575,28 @@ export class SubagentManager {
       });
 
       if (!background) {
+        await this.loadIndex(parent.id);
+        const now = new Date().toISOString();
+        this.upsertRecord({
+          subSessionId,
+          parentSessionId: parent.id,
+          role: task.role,
+          mode,
+          status: 'running',
+          background: false,
+          prompt: task.prompt,
+          summary: '',
+          error: null,
+          worktreePath: worktreePath ?? null,
+          diffStat: null,
+          worktreeCleaned: false,
+          latestStep: '执行中',
+          stepCount: 0,
+          createdAt: now,
+          updatedAt: now,
+          finishedAt: null,
+        });
+        await this.persistIndex(parent.id);
         await parent.append({
           type: 'subagent/spawned',
           parentSessionId: parent.id,

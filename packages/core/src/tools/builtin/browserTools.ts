@@ -359,9 +359,10 @@ export function browserTypeTool(deps: BrowserToolsDeps): ToolDefinition {
       if (!parsed.success) {
         return { content: 'browser_type 参数非法：需要提供 selector 与 text。', isError: true };
       }
+      const looksSensitive = /password|passwd|secret|token/i.test(parsed.data.selector);
       await requireInteractionPermission(ctx, 'browser_type', '浏览器输入', parsed.data.selector, {
         selector: parsed.data.selector,
-        text: parsed.data.text,
+        text: looksSensitive ? '***（敏感输入已脱敏）' : parsed.data.text,
       });
       const client = await deps.browser.ensureClient();
       const result = await client.type(parsed.data.selector, parsed.data.text, {
