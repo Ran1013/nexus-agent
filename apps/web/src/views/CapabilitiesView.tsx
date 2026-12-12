@@ -12,6 +12,7 @@ import {
 import { Button, EmptyState, Field, Panel } from '../components/ui';
 import { KnowledgePanel } from '../components/KnowledgePanel';
 import { FeishuDocsPanel } from '../components/FeishuDocsPanel';
+import { SkillsWorkbenchPanel } from '../components/SkillsWorkbenchPanel';
 
 type TabKey = 'models' | 'skills' | 'mcp' | 'knowledge' | 'feishu';
 
@@ -359,35 +360,7 @@ export function CapabilitiesView() {
           </>
         ) : null}
 
-        {tab === 'skills' ? (
-          <Panel title="已加载技能">
-            {skills.length === 0 ? (
-              <EmptyState
-                icon={<Sparkles size={22} />}
-                title="没有发现技能"
-                description="技能来自项目级或用户级 Skill 目录，可在对话输入 / 调用。"
-              />
-            ) : (
-              <div className="flex flex-col gap-2">
-                {skills.map((skill) => (
-                  <div key={`${skill.source}-${skill.name}`} className="panel-flat p-3">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-sm font-medium">{skill.name}</span>
-                      <span className="chip">{skill.source === 'project' ? '项目级' : '用户级'}</span>
-                      <div className="flex-1" />
-                      <span className="chip font-mono" title={skill.path}>
-                        {skill.path}
-                      </span>
-                    </div>
-                    {skill.description ? (
-                      <p className="mt-1.5 text-xs leading-relaxed muted">{skill.description}</p>
-                    ) : null}
-                  </div>
-                ))}
-              </div>
-            )}
-          </Panel>
-        ) : null}
+        {tab === 'skills' ? <SkillsWorkbenchPanel /> : null}
 
         {tab === 'knowledge' ? (
           <Panel title="离线知识库（纯 TS BM25）">

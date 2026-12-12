@@ -10,6 +10,7 @@ import { CheckpointSettingsCard } from '../components/CheckpointSettingsCard';
 import { ModelRoutingPanel } from '../components/ModelRoutingPanel';
 import { UsageDashboardPanel } from '../components/UsageDashboardPanel';
 import { BrowserSettingsPanel } from '../components/BrowserSettingsPanel';
+import { Compass } from 'lucide-react';
 
 const PRESETS: Array<{ value: PermissionPreset; label: string }> = [
   { value: 'read-only', label: '只读' },
@@ -21,6 +22,7 @@ export function SettingsView() {
   const settings = useAppStore((s) => s.settings);
   const providers = useAppStore((s) => s.providers);
   const saveSettings = useAppStore((s) => s.saveSettings);
+  const openOnboarding = useAppStore((s) => s.openOnboarding);
 
   const [providerId, setProviderId] = useState('');
   const [modelId, setModelId] = useState('');
@@ -237,6 +239,19 @@ export function SettingsView() {
         <BrowserSettingsPanel />
 
         <FeishuChannelPanel />
+
+        <div className="panel p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-sm font-medium">首次启动引导向导</div>
+            <Button onClick={() => openOnboarding()}>
+              <Compass size={13} />
+              重新打开新手引导
+            </Button>
+          </div>
+          <div className="mt-1 text-[11px] muted">
+            引导状态：{settings?.onboardingCompleted ? '已完成' : '未完成'}
+          </div>
+        </div>
 
         <div>
           <Button variant="primary" disabled={saving} onClick={() => void save()}>

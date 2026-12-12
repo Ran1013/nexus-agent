@@ -130,6 +130,9 @@ export interface AppState {
   cronTasks: CronTask[];
   settings: Settings | null;
 
+  /* V11：首次启动引导向导是否处于展示中。 */
+  onboardingVisible: boolean;
+
   /* V4：远程 SSH 主机档案 */
   sshProfiles: SshProfileView[];
 
@@ -202,6 +205,10 @@ export interface AppState {
   loadMcp: () => Promise<void>;
   loadCron: () => Promise<void>;
   loadSettings: () => Promise<void>;
+  /* V11：重新打开 / 关闭首次启动引导向导。 */
+  openOnboarding: () => void;
+  closeOnboarding: () => void;
+  completeOnboarding: () => Promise<void>;
   loadSshProfiles: () => Promise<void>;
   openChangesDrawer: (checkpointId?: string) => void;
   closeChangesDrawer: () => void;
@@ -453,6 +460,7 @@ export const useAppStore = create<AppState>((set, get) => {
     mcpServers: [],
     cronTasks: [],
     settings: null,
+    onboardingVisible: false,
     sshProfiles: [],
     changesDrawerOpen: false,
     changesDrawerCheckpointId: null,
@@ -519,6 +527,12 @@ export const useAppStore = create<AppState>((set, get) => {
         get().loadCron(),
         get().loadSettings(),
       ]);
+      // V11：既没有配置任何模型提供方、也没完成过引导时，展示首次启动向导。
+      const state = get();
+      const needsOnboarding =
+        state.providers.length === 0 &&
+        state.settings?.onboardingCompleted !== true;
+      if (needsOnboarding) set({ onboardingVisible: true });
       return true;
     },
 
@@ -889,6 +903,24 @@ export const useAppStore = create<AppState>((set, get) => {
     async loadSettings() {
       try {
         set({ settings: await api.getSettings() });
+      } catch (err) {
+        report(err);
+      }
+    },
+
+    openOnboarding() {
+      set({ onboardingVisible: true });
+    },
+
+    closeOnboarding() {
+      set({ onboardingVisible: false });
+    },
+
+    async completeOnboarding() {
+      try {
+        const next = await api.updateSettings({ onboardingCompleted: true });
+        set({ settings: next, onboardingVisible: false });
+        get().pushToast('success', '引导已完成');
       } catch (err) {
         report(err);
       }

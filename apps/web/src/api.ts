@@ -45,6 +45,9 @@ import type {
   ContextBudgetSnapshot,
   ContextCompactResult,
   MemoryConflict,
+  SkillDetail,
+  SkillTemplate,
+  PluginSummary,
 } from '@nexus/protocol';
 
 export interface MemoryOverview {
@@ -319,6 +322,56 @@ export const api = {
     request<void>(`/api/mcp/${encodeURIComponent(name)}/reload`, { method: 'POST' }),
 
   listSkills: () => request<SkillSummary[]>('/api/skills'),
+
+  /* --------------------------- V11 技能插件工作台 --------------------------- */
+
+  /** V11：读取单个技能的完整 SKILL.md 与元数据。 */
+  getSkill: (name: string) =>
+    request<{ skill: SkillDetail; markdown: string; resources: string[] }>(
+      `/api/skills/${encodeURIComponent(name)}`,
+    ),
+
+  /** V11：列出内置技能模板库。 */
+  listSkillTemplates: () => request<{ templates: SkillTemplate[] }>('/api/skills/templates'),
+
+  /** V11：一键安装内置模板。 */
+  installSkillTemplate: (name: string) =>
+    request<{ ok: boolean; skill: SkillDetail }>(
+      `/api/skills/templates/${encodeURIComponent(name)}/install`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+
+  /** V11：新建 / 更新技能（走完整安全校验）。 */
+  saveSkill: (name: string, markdown: string) =>
+    request<{ ok: boolean; skill: SkillDetail }>(`/api/skills/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ markdown }),
+    }),
+
+  /** V11：技能启停。 */
+  toggleSkill: (name: string, enabled: boolean) =>
+    request<{ ok: boolean }>(`/api/skills/${encodeURIComponent(name)}/toggle`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    }),
+
+  /** V11：删除技能。 */
+  deleteSkill: (name: string) =>
+    request<{ ok: boolean }>(`/api/skills/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+
+  /** V11：导入技能 Markdown。 */
+  importSkill: (markdown: string) =>
+    request<{ ok: boolean; skill: SkillDetail }>('/api/skills/import', {
+      method: 'POST',
+      body: JSON.stringify({ markdown }),
+    }),
+
+  /** V11：列出已注册插件的挂载摘要。 */
+  listPlugins: () => request<{ plugins: PluginSummary[] }>('/api/plugins'),
+
+  /** V11：导出技能为 `.md`（服务端强制 attachment + nosniff）。 */
+  exportSkill: (name: string) =>
+    requestBlob(`/api/skills/${encodeURIComponent(name)}/export`),
 
   listCron: () => request<{ tasks: CronTask[] }>('/api/cron'),
   createCron: (body: CronCreateBody) =>

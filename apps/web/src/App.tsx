@@ -11,11 +11,16 @@ import { ChatView } from './views/ChatView';
 import { MemoryView } from './views/MemoryView';
 import { CronView } from './views/CronView';
 import { SettingsView } from './views/SettingsView';
+import { OnboardingWizard } from './components/OnboardingWizard';
 
 export function App() {
   const boot = useAppStore((s) => s.boot);
   const nav = useAppStore((s) => s.nav);
   const bootstrap = useAppStore((s) => s.bootstrap);
+  const providers = useAppStore((s) => s.providers);
+  const onboardingVisible = useAppStore((s) => s.onboardingVisible);
+  const completeOnboarding = useAppStore((s) => s.completeOnboarding);
+  const closeOnboarding = useAppStore((s) => s.closeOnboarding);
 
   useEffect(() => {
     void bootstrap();
@@ -34,6 +39,21 @@ export function App() {
     return (
       <div className="h-full">
         <TokenGate />
+        <Toasts />
+      </div>
+    );
+  }
+
+  if (onboardingVisible) {
+    return (
+      <div className="h-full overflow-y-auto p-6" style={{ background: 'var(--app-bg)' }}>
+        <div className="mx-auto max-w-2xl">
+          <OnboardingWizard
+            providers={providers}
+            onComplete={completeOnboarding}
+            onSkip={closeOnboarding}
+          />
+        </div>
         <Toasts />
       </div>
     );
