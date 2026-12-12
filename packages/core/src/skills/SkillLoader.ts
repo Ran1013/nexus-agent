@@ -43,9 +43,27 @@ function parseSkillMarkdown(content: string): { name: string; description: strin
 export class SkillLoader {
   private readonly stateRoot: string;
   private skills = new Map<string, SkillMeta>();
+  /**
+   * V11：已停用的技能名集合。
+   *
+   * 停用的技能**仍保留元数据**（工作台要展示它们），但不再注入系统提示词，
+   * 也不能被 `skill_read` 读出正文。
+   */
+  private disabled = new Set<string>();
 
-  constructor(options: { stateRoot: string }) {
+  constructor(options: { stateRoot: string; disabledSkills?: Set<string> }) {
     this.stateRoot = options.stateRoot;
+    if (options.disabledSkills) this.disabled = new Set(options.disabledSkills);
+  }
+
+  /** 更新停用技能集合（启停后热生效，无需重启）。 */
+  setDisabledSkills(disabled: Set<string>): void {
+    this.disabled = new Set(disabled);
+  }
+
+  /** 技能是否处于停用态。 */
+  isDisabled(name: string): boolean {
+    return this.disabled.has(name);
   }
 
   /**
@@ -140,18 +158,25 @@ export class SkillLoader {
     }
   }
 
+  /** 全部技能（含已停用，用于工作台展示）。 */
   list(): SkillMeta[] {
     return [...this.skills.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  /** 启用态技能（注入系统提示词的只有这些）。 */
+  listEnabled(): SkillMeta[] {
+    return this.list().filter((s) => !this.disabled.has(s.name));
   }
 
   get(name: string): SkillMeta | undefined {
     return this.skills.get(name);
   }
 
-  /** 读取技能正文与同目录附属资源清单。 */
+  /** 读取技能正文与同目录附属资源清单（已停用的技能拒绝读取）。 */
   async readBody(name: string): Promise<{ content: string; resources: string[] } | null> {
     const skill = this.skills.get(name);
     if (!skill) return null;
+    if (this.disabled.has(name)) return null;
     const content = await fsp.readFile(skill.path, 'utf8');
     const dir = path.dirname(skill.path);
     const resources = (await fsp.readdir(dir)).filter((f) => f !== 'SKILL.md');

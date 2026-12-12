@@ -32,6 +32,8 @@ export * from './host/Session.js';
 export * from './host/HarnessHost.js';
 export * from './plan/PlanMode.js';
 export * from './skills/SkillLoader.js';
+export * from './skills/SkillManager.js';
+export * from './skills/builtinTemplates.js';
 export * from './mcp/McpHub.js';
 export * from './subagent/SubagentManager.js';
 export * from './commands/planCommands.js';

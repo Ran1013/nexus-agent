@@ -13,6 +13,7 @@ import type {
   WebhookConfig,
   ContextBudgetSnapshot,
   ContextCompactResult,
+  PluginSummary,
 } from '@nexus/protocol';
 import { nexusPaths, resolveStateRoot, sessionDir, type NexusPaths } from '../paths.js';
 import { ConfigStore } from '../config/ConfigStore.js';
@@ -70,6 +71,7 @@ import { registerPlanCommands } from '../commands/planCommands.js';
 import { registerRollbackCommand } from '../commands/rollbackCommands.js';
 import { PlanMode } from '../plan/PlanMode.js';
 import { SkillLoader, type SkillMeta } from '../skills/SkillLoader.js';
+import { SkillManager } from '../skills/SkillManager.js';
 import { McpHub, type McpServerStatus } from '../mcp/McpHub.js';
 import { SubagentManager } from '../subagent/SubagentManager.js';
 import { planSubmitTool } from '../tools/builtin/planSubmitTool.js';
@@ -170,6 +172,8 @@ export class HarnessHost implements HostFacade {
   readonly assembler = new SystemPromptAssembler();
   readonly planMode = new PlanMode();
   readonly skillLoader: SkillLoader;
+  /** V11：技能管理器（工作台内核：增删改查 / 启停 / 模板 / 导入导出）。 */
+  readonly skillManager: SkillManager;
   readonly mcpHub = new McpHub();
   readonly subagents: SubagentManager;
   readonly plugins = new PluginRegistry();
@@ -265,6 +269,7 @@ export class HarnessHost implements HostFacade {
       getConfig: () => this.config.readSettings().budget,
     });
 
+    this.skillManager = new SkillManager({ stateRoot: this.stateRoot });
     this.skillLoader = new SkillLoader({ stateRoot: this.stateRoot });
     this.channels = new ChannelManager({
       plugins: this.plugins,
@@ -1751,11 +1756,25 @@ export class HarnessHost implements HostFacade {
     return this.skillLoader.list();
   }
 
-  /** 重新扫描技能目录并同步系统提示词用的技能清单。 */
+  /**
+   * 重新扫描技能目录并同步系统提示词用的技能清单。
+   *
+   * V11：启停状态来自 `<stateRoot>/skills-state.json`（0600，受 PathFence 保护），
+   * 停用的技能**不再注入系统提示词**，但仍保留在工作台列表中。
+   */
   async refreshSkills(workspaceRoot?: string): Promise<SkillMeta[]> {
+    const disabled = await this.skillManager.disabledSkills();
+    this.skillLoader.setDisabledSkills(disabled);
     const found = await this.skillLoader.scan(workspaceRoot, this.skillScanEnv);
-    this.skills = found.map((s) => ({ name: s.name, description: s.description, path: s.path }));
+    this.skills = found
+      .filter((s) => !disabled.has(s.name))
+      .map((s) => ({ name: s.name, description: s.description, path: s.path }));
     return found;
+  }
+
+  /** V11：列出全部插件的挂载摘要（只读）。 */
+  listPluginSummaries(): PluginSummary[] {
+    return this.plugins.listSummaries();
   }
 
   /**
@@ -1770,6 +1789,7 @@ export class HarnessHost implements HostFacade {
     await this.refreshSkills(session.workspaceRoot);
     const skill = this.skillLoader.get(skillName);
     if (!skill) return `未找到技能：${skillName}`;
+    if (this.skillLoader.isDisabled(skillName)) return `技能已停用：${skillName}`;
     const body = await fsp.readFile(skill.path, 'utf8');
     const content = args
       ? `${body}\n\n## 用户附加指令\n${args}`
