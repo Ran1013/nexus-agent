@@ -43,6 +43,8 @@ export const SubagentRecordSchema = z.object({
   worktreePath: z.string().nullable().default(null),
   /** worktree 变更统计。 */
   diffStat: z.string().nullable().default(null),
+  /** worktree 是否已被安全清理。 */
+  worktreeCleaned: z.boolean().default(false),
   /** 最新一步的可读描述（看板列表展示）。 */
   latestStep: z.string().default(''),
   /** 已推进的工具调用步数。 */

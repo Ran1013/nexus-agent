@@ -387,13 +387,17 @@ describe('子 Agent 委派', () => {
     expect(summaries.join('|')).toContain('结论A');
     expect(summaries.join('|')).toContain('结论B');
 
-    // 子会话日志独立落盘
+    // 子会话日志独立落盘（V9 起同目录另有 index.json 索引文件）
     const subagentsDir = path.join(stateRoot, 'sessions', session.id, 'subagents');
-    const dirs = fs.readdirSync(subagentsDir);
+    const dirs = fs.readdirSync(subagentsDir).filter((name) => name !== 'index.json');
     expect(dirs).toHaveLength(2);
     for (const dir of dirs) {
       expect(fs.existsSync(path.join(subagentsDir, dir, 'log.jsonl'))).toBe(true);
     }
+    // V9：子任务索引文件必须存在且权限收紧
+    const indexFile = path.join(subagentsDir, 'index.json');
+    expect(fs.existsSync(indexFile)).toBe(true);
+    expect(fs.statSync(indexFile).mode & 0o777).toBe(0o600);
   });
 
   it('worktree 模式隔离修改，不污染主工作区', async () => {

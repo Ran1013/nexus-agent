@@ -101,3 +101,4 @@ export * from './browser/CdpClient.js';
 export * from './browser/MockCdpTransport.js';
 export * from './browser/BrowserSessionManager.js';
 export * from './tools/builtin/browserTools.js';
+export * from './tools/builtin/subagentControlTools.js';

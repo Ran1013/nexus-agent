@@ -54,6 +54,8 @@ export interface AgentLoopOptions {
   feishuDocs?: import('../channels/feishu/FeishuDocService.js').FeishuDocService;
   /** V9：浏览器会话管理器（供 browser_* 工具使用）。 */
   browser?: import('../browser/BrowserSessionManager.js').BrowserSessionManager;
+  /** V9：外部取消信号（用于单个子任务被取消时立刻中止当前 Turn）。 */
+  signal?: AbortSignal;
   /** V3：当前会话模型是否支持视觉识图。 */
   supportsVision?: boolean;
   /** V3：当前会话模型 id（用于非视觉拦截提示）。 */
@@ -160,6 +162,13 @@ export class AgentLoop {
     const turnId = randomUUID();
     const controller = new AbortController();
     this.abortController = controller;
+    // V9：外部取消信号与内部控制器联动（单任务取消）
+    const externalSignal = this.options.signal;
+    const onExternalAbort = (): void => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) controller.abort();
+      else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
 
     const stepBudget = this.options.stepBudget ?? 24;
     let steps = 0;
@@ -476,6 +485,7 @@ export class AgentLoop {
       reason = 'error';
       error = (err as Error).message;
     } finally {
+      externalSignal?.removeEventListener('abort', onExternalAbort);
       await session.append({ type: 'turn/end', turnId, reason, error });
       this.abortController = null;
       if (this.options.plugins) {

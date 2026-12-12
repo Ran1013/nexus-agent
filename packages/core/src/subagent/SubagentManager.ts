@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import type { SubagentRecord, SubagentStatus } from '@nexus/protocol';
 import { ApprovalService } from '../approval/ApprovalService.js';
 import { QuestionService } from '../approval/QuestionService.js';
 import { PathFence } from '../sandbox/PathFence.js';
@@ -36,6 +37,24 @@ export interface SubagentResult {
   worktreePath?: string;
   diffStat?: string;
   error?: string;
+}
+
+/** 后台派发的返回结果（立即返回，任务在后台推进）。 */
+export interface SubagentDispatch {
+  role: string;
+  subSessionId: string;
+  mode: SubagentMode;
+  status: SubagentStatus;
+}
+
+/** 子任务事件日志条目（看板展开视图）。 */
+export interface SubagentEventEntry {
+  type: string;
+  step: number;
+  toolName: string | null;
+  message: string;
+  status: string;
+  timestamp: string;
 }
 
 export interface SubagentManagerOptions {
@@ -79,6 +98,23 @@ export interface SubagentManagerOptions {
 /** 子 Agent 一律屏蔽的交互 / 顶层专属工具。 */
 const INTERACTIVE_TOOLS = ['ask_user', 'plan_submit', 'goal_manage'];
 
+/** 后台派发队列条目。 */
+interface QueuedTask {
+  parent: Session;
+  task: SubagentTask;
+  depth: number;
+  subSessionId: string;
+  controller: AbortController;
+}
+
+/** 运行中的子任务句柄。 */
+interface RunningTask {
+  subSessionId: string;
+  parentSessionId: string;
+  controller: AbortController;
+  loop: AgentLoop | null;
+}
+
 /**
  * 主从子 Agent 委派。
  *
@@ -86,12 +122,27 @@ const INTERACTIVE_TOOLS = ['ask_user', 'plan_submit', 'goal_manage'];
  * - 嵌套深度上限 maxDepth=2，达到上限时移除 spawn_subagent / goal_manage 工具
  * - 子 Agent 审批策略强制 never：遇需审批操作立即确定性拒绝，绝不弹窗阻塞用户
  * - mode='worktree' 时在临时目录创建 Git worktree 隔离修改
+ * - V9：每个子任务绑定独立 AbortController，可单独取消；
+ *   支持 background 非阻塞派发、实时进度事件、index.json 持久化与 worktree 安全清理
  */
 export class SubagentManager {
   private readonly options: SubagentManagerOptions;
   private readonly maxDepth: number;
   private readonly maxConcurrency: number;
   private active = 0;
+
+  /** 运行中的后台 / 同步子任务句柄（按 subSessionId 索引）。 */
+  private readonly running = new Map<string, RunningTask>();
+  /** 后台派发队列。 */
+  private readonly queue: QueuedTask[] = [];
+  /** 各父会话的子任务索引（内存缓存，落盘在 sessions/<parentId>/subagents/index.json）。 */
+  private readonly indexes = new Map<string, SubagentRecord[]>();
+  /** 已完成初始化（收敛僵尸状态）的父会话。 */
+  private readonly initialized = new Set<string>();
+  /** 写盘串行化（避免并发写同一份 index.json 互相覆盖）。 */
+  private writeChain: Promise<void> = Promise.resolve();
+  /** 父会话引用（派发时登记，worktree 清理时定位工作目录）。 */
+  private readonly parentSessions = new Map<string, Session>();
 
   constructor(options: SubagentManagerOptions) {
     this.options = options;
@@ -108,8 +159,28 @@ export class SubagentManager {
     return this.maxDepth;
   }
 
-  /** 并行执行一组子任务（最多 4 个并发）。 */
+  /**
+   * 初始化子任务索引：把遗留的 `running` 状态收敛为 `cancelled`。
+   *
+   * 守护进程重启后，上一轮未跑完的子任务不可能再继续，
+   * 必须显式标记为已取消，绝不能让看板一直显示「运行中」。
+   */
+  async init(): Promise<void> {
+    const root = path.join(this.options.stateRoot, 'sessions');
+    let entries: string[] = [];
+    try {
+      entries = await fsp.readdir(root);
+    } catch {
+      return;
+    }
+    for (const parentId of entries) {
+      await this.loadIndex(parentId);
+    }
+  }
+
+  /** 并行执行一组子任务（最多 4 个并发），保持 V1–V8 的同步语义。 */
   async spawn(parent: Session, tasks: SubagentTask[], depth: number): Promise<SubagentResult[]> {
+    this.parentSessions.set(parent.id, parent);
     const limited = tasks.slice(0, this.maxConcurrency);
     const results: SubagentResult[] = [];
     const queue = [...limited];
@@ -133,14 +204,294 @@ export class SubagentManager {
     return results;
   }
 
+  /**
+   * V9：后台非阻塞派发。
+   *
+   * 立即返回已派发的子任务 id；子任务在后台并发推进（并发上限仍是 4）。
+   */
+  async spawnBackground(
+    parent: Session,
+    tasks: SubagentTask[],
+    depth: number,
+  ): Promise<SubagentDispatch[]> {
+    this.parentSessions.set(parent.id, parent);
+    await this.loadIndex(parent.id);
+    const limited = tasks.slice(0, this.maxConcurrency);
+    const dispatches: SubagentDispatch[] = [];
+
+    for (const task of limited) {
+      const subSessionId = randomUUID();
+      const mode = task.mode ?? 'read-only';
+      const controller = new AbortController();
+      const now = new Date().toISOString();
+      const record: SubagentRecord = {
+        subSessionId,
+        parentSessionId: parent.id,
+        role: task.role,
+        mode,
+        status: 'running',
+        background: true,
+        prompt: task.prompt,
+        summary: '',
+        error: null,
+        worktreePath: null,
+        diffStat: null,
+        worktreeCleaned: false,
+        latestStep: '已派发，等待执行',
+        stepCount: 0,
+        createdAt: now,
+        updatedAt: now,
+        finishedAt: null,
+      };
+      this.upsertRecord(record);
+      await this.persistIndex(parent.id);
+      await parent.append({
+        type: 'subagent/spawned',
+        parentSessionId: parent.id,
+        subSessionId,
+        role: task.role,
+        prompt: task.prompt,
+        mode,
+        depth: depth + 1,
+        background: true,
+      });
+
+      this.queue.push({ parent, task, depth, subSessionId, controller });
+      dispatches.push({
+        role: task.role,
+        subSessionId,
+        mode,
+        status: 'running',
+      });
+    }
+
+    void this.drainQueue();
+    return dispatches;
+  }
+
+  /** 取消单个运行中的子任务（不影响同批其他子任务与父会话）。 */
+  cancel(parentSessionId: string, subSessionId: string): boolean {
+    const handle = this.running.get(subSessionId);
+    if (!handle) return false;
+    handle.controller.abort();
+    handle.loop?.cancel();
+    this.patchRecord(parentSessionId, subSessionId, {
+      status: 'cancelled',
+      error: '任务已被取消',
+      latestStep: '已取消',
+      finishedAt: new Date().toISOString(),
+    });
+    void this.persistIndex(parentSessionId);
+    return true;
+  }
+
+  /** 取消全部运行中的子任务（守护进程退出时调用）。 */
+  async cancelAll(): Promise<void> {
+    for (const handle of [...this.running.values()]) {
+      handle.controller.abort();
+      handle.loop?.cancel();
+      this.patchRecord(handle.parentSessionId, handle.subSessionId, {
+        status: 'cancelled',
+        error: '宿主已关闭，任务被取消',
+        latestStep: '已取消',
+        finishedAt: new Date().toISOString(),
+      });
+    }
+    this.queue.length = 0;
+    for (const parentId of this.indexes.keys()) {
+      await this.persistIndex(parentId);
+    }
+  }
+
+  /** 列出某个父会话的全部子任务记录。 */
+  async listSubagents(parentSessionId: string): Promise<SubagentRecord[]> {
+    await this.loadIndex(parentSessionId);
+    return [...(this.indexes.get(parentSessionId) ?? [])];
+  }
+
+  /** 读取某个子任务的完整事件日志（看板展开视图）。 */
+  async readSubagentEvents(
+    parentSessionId: string,
+    subSessionId: string,
+  ): Promise<SubagentEventEntry[]> {
+    const file = path.join(
+      subagentDir(this.options.stateRoot, parentSessionId, subSessionId),
+      'log.jsonl',
+    );
+    let raw: string;
+    try {
+      raw = await fsp.readFile(file, 'utf8');
+    } catch {
+      return [];
+    }
+    const entries: SubagentEventEntry[] = [];
+    let step = 0;
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue;
+      let event: Record<string, unknown>;
+      try {
+        event = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const type = String(event['type'] ?? '');
+      const timestamp = String(event['timestamp'] ?? '');
+      if (type === 'tool/call') {
+        step += 1;
+        entries.push({
+          type,
+          step,
+          toolName: String(event['name'] ?? ''),
+          message: `调用工具 ${String(event['name'] ?? '')}`,
+          status: 'running',
+          timestamp,
+        });
+        continue;
+      }
+      if (type === 'tool/result') {
+        entries.push({
+          type,
+          step,
+          toolName: String(event['name'] ?? ''),
+          message: `工具 ${String(event['name'] ?? '')} ${
+            event['isError'] === true ? '执行失败' : '执行完成'
+          }`,
+          status: event['isError'] === true ? 'failed' : 'running',
+          timestamp,
+        });
+        continue;
+      }
+      if (type === 'assistant/message') {
+        const content = String(event['content'] ?? '').trim();
+        if (!content) continue;
+        entries.push({
+          type,
+          step,
+          toolName: null,
+          message: content.slice(0, 500),
+          status: 'running',
+          timestamp,
+        });
+        continue;
+      }
+      if (type === 'turn/end') {
+        entries.push({
+          type,
+          step,
+          toolName: null,
+          message: `本轮结束（${String(event['reason'] ?? 'completed')}）`,
+          status: String(event['reason'] ?? 'completed'),
+          timestamp,
+        });
+      }
+    }
+    return entries;
+  }
+
+  /**
+   * V9：安全清理 worktree。
+   *
+   * 只允许清理位于系统临时目录且名字匹配 `nexus-worktree-*` 的目录，
+   * 绝不允许通过参数注入去删除任意路径。
+   */
+  async cleanupWorktree(
+    parentSessionId: string,
+    subSessionId: string,
+  ): Promise<{ ok: boolean; message: string }> {
+    await this.loadIndex(parentSessionId);
+    const record = this.findRecord(parentSessionId, subSessionId);
+    if (!record) {
+      return { ok: false, message: '未找到该子任务记录。' };
+    }
+    const target = record.worktreePath;
+    if (!target) {
+      return { ok: false, message: '该子任务没有关联的 worktree。' };
+    }
+    if (record.worktreeCleaned) {
+      return { ok: false, message: '该 worktree 已被清理。' };
+    }
+    const resolved = path.resolve(target);
+    const tmpRoot = path.resolve(os.tmpdir());
+    const relative = path.relative(tmpRoot, resolved);
+    const insideTmp = relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
+    const baseName = path.basename(resolved);
+    if (!insideTmp || !/^nexus-worktree-[A-Za-z0-9_-]+$/.test(baseName)) {
+      return {
+        ok: false,
+        message: `拒绝清理：路径不在临时目录的 nexus-worktree-* 之内（${resolved}）`,
+      };
+    }
+
+    const parent = this.parentSessions.get(parentSessionId);
+    const env = parent
+      ? this.options.createEnvironment
+        ? this.options.createEnvironment(parent)
+        : new LocalExecutionEnvironment({ workspaceRoot: parent.workspaceRoot })
+      : new LocalExecutionEnvironment({ workspaceRoot: this.options.stateRoot });
+    const removal = await env.execCommand(
+      {
+        cmd: `git worktree remove --force ${JSON.stringify(resolved)}`,
+        cwd: parent?.workspaceRoot ?? this.options.stateRoot,
+        timeoutMs: 30_000,
+      },
+      new AbortController().signal,
+    );
+    if (removal.exitCode !== 0) {
+      return {
+        ok: false,
+        message: `git worktree remove 失败：${(removal.stderr || removal.stdout).trim()}`,
+      };
+    }
+    await fsp.rm(resolved, { recursive: true, force: true }).catch(() => undefined);
+    this.patchRecord(parentSessionId, subSessionId, {
+      worktreeCleaned: true,
+      worktreePath: null,
+      latestStep: 'worktree 已清理',
+    });
+    await this.persistIndex(parentSessionId);
+    return { ok: true, message: `已清理 worktree：${resolved}` };
+  }
+
+  /* --------------------------- 内部实现 --------------------------- */
+
+  /** 后台队列调度（并发上限 maxConcurrency）。 */
+  private async drainQueue(): Promise<void> {
+    while (this.queue.length > 0 && this.active < this.maxConcurrency) {
+      const item = this.queue.shift();
+      if (!item) return;
+      this.active += 1;
+      void this.runOne(item.parent, item.task, item.depth, {
+        subSessionId: item.subSessionId,
+        controller: item.controller,
+        background: true,
+      })
+        .catch(() => undefined)
+        .finally(() => {
+          this.active -= 1;
+          void this.drainQueue();
+        });
+    }
+  }
+
   private async runOne(
     parent: Session,
     task: SubagentTask,
     depth: number,
+    dispatch?: { subSessionId: string; controller: AbortController; background: boolean },
   ): Promise<SubagentResult> {
-    const subSessionId = randomUUID();
+    const subSessionId = dispatch?.subSessionId ?? randomUUID();
     const requestedMode = task.mode ?? 'read-only';
     const childDepth = depth + 1;
+    const controller = dispatch?.controller ?? new AbortController();
+    const background = dispatch?.background === true;
+
+    const handle: RunningTask = {
+      subSessionId,
+      parentSessionId: parent.id,
+      controller,
+      loop: null,
+    };
+    this.running.set(subSessionId, handle);
 
     let worktreePath: string | undefined;
     try {
@@ -154,12 +505,28 @@ export class SubagentManager {
       if (effectiveMode === 'worktree') {
         worktreePath = await this.createWorktree(parent.workspaceRoot);
         if (!worktreePath) {
-          return {
+          const failed: SubagentResult = {
             role: task.role,
             subSessionId,
             status: 'failed',
             summary: '当前工作区不是 Git 仓库，无法创建 worktree 隔离环境。',
           };
+          await parent.append({
+            type: 'subagent/completed',
+            parentSessionId: parent.id,
+            subSessionId,
+            role: task.role,
+            status: 'failed',
+            summary: failed.summary,
+            worktreePath,
+          });
+          await this.finishRecord(parent.id, subSessionId, {
+            status: 'failed',
+            summary: failed.summary,
+            error: failed.summary,
+            latestStep: 'worktree 创建失败',
+          });
+          return failed;
         }
       }
 
@@ -189,19 +556,38 @@ export class SubagentManager {
         parentSessionId: parent.id,
       });
 
-      await parent.append({
-        type: 'subagent/spawned',
-        parentSessionId: parent.id,
-        subSessionId,
-        role: task.role,
-        prompt: task.prompt,
-        mode,
-        depth: childDepth,
+      if (!background) {
+        await parent.append({
+          type: 'subagent/spawned',
+          parentSessionId: parent.id,
+          subSessionId,
+          role: task.role,
+          prompt: task.prompt,
+          mode,
+          depth: childDepth,
+        });
+      }
+
+      // 实时进度：子会话的每一步工具调用都转发给父会话
+      let step = 0;
+      const unsubscribe = child.subscribe((event) => {
+        if (event.type !== 'runtime/tool-progress') return;
+        if (event.phase !== 'end') return;
+        step += 1;
+        void this.emitProgress(parent, {
+          subSessionId,
+          role: task.role,
+          step,
+          toolName: event.name,
+          message: `工具 ${event.name} ${event.isError ? '失败' : '完成'}`,
+          status: 'running',
+        });
       });
 
       const resolved = this.resolveTaskModel(parent, task, mode);
       const { providerId, modelId, provider } = resolved;
       if (!provider || !modelId) {
+        unsubscribe();
         const failed: SubagentResult = {
           role: task.role,
           subSessionId,
@@ -217,6 +603,13 @@ export class SubagentManager {
           status: 'failed',
           summary: failed.summary,
           worktreePath,
+        });
+        await this.finishRecord(parent.id, subSessionId, {
+          status: 'failed',
+          summary: failed.summary,
+          error: failed.summary,
+          worktreePath: worktreePath ?? null,
+          latestStep: '模型未就绪',
         });
         return failed;
       }
@@ -273,7 +666,10 @@ export class SubagentManager {
         subagents: this,
         plugins: this.options.plugins,
         seatbeltAvailable: env.kind === 'local',
+        // V9：外部取消信号（单任务取消）
+        signal: controller.signal,
       });
+      handle.loop = loop;
 
       const remoteNotice =
         requestedMode === 'worktree' && effectiveMode === 'read-only'
@@ -281,6 +677,8 @@ export class SubagentManager {
           : '';
       const prompt = `你是主 Agent 的子 Agent，职责：${task.role}\n\n任务：\n${task.prompt}${remoteNotice}\n\n请完成该任务并给出结构化结论摘要。`;
       const outcome = await loop.runTurn(prompt, 'user');
+
+      unsubscribe();
 
       const lastAssistant = [...child.events]
         .reverse()
@@ -291,11 +689,12 @@ export class SubagentManager {
           : '(子 Agent 未产生文本结论)';
 
       const diffStat = worktreePath ? await this.collectDiffStat(worktreePath) : undefined;
+      const cancelled = outcome.reason === 'cancelled';
 
       const result: SubagentResult = {
         role: task.role,
         subSessionId,
-        status: outcome.reason === 'completed' ? 'completed' : 'failed',
+        status: cancelled ? 'cancelled' : outcome.reason === 'completed' ? 'completed' : 'failed',
         summary,
         worktreePath,
         diffStat,
@@ -310,6 +709,19 @@ export class SubagentManager {
         worktreePath,
         diffStat,
       });
+      await this.finishRecord(parent.id, subSessionId, {
+        status: result.status,
+        summary,
+        error:
+          cancelled
+            ? '任务已被取消'
+            : result.status === 'failed'
+              ? (outcome.error ?? '执行失败')
+              : null,
+        worktreePath: worktreePath ?? null,
+        diffStat: diffStat ?? null,
+        latestStep: cancelled ? '已取消' : '已完成',
+      });
       return result;
     } catch (err) {
       const message = (err as Error).message;
@@ -322,8 +734,157 @@ export class SubagentManager {
         summary: message,
         worktreePath,
       });
+      await this.finishRecord(parent.id, subSessionId, {
+        status: 'failed',
+        summary: message,
+        error: message,
+        worktreePath: worktreePath ?? null,
+        latestStep: '执行异常',
+      });
       return { role: task.role, subSessionId, status: 'failed', summary: message, worktreePath };
+    } finally {
+      this.running.delete(subSessionId);
     }
+  }
+
+  /** 向父会话写入并广播一条进度事件。 */
+  private async emitProgress(
+    parent: Session,
+    payload: {
+      subSessionId: string;
+      role: string;
+      step: number;
+      toolName: string | null;
+      message: string;
+      status: SubagentStatus;
+    },
+  ): Promise<void> {
+    await parent.append({
+      type: 'subagent/progress',
+      parentSessionId: parent.id,
+      subSessionId: payload.subSessionId,
+      role: payload.role,
+      step: payload.step,
+      toolName: payload.toolName,
+      message: payload.message,
+      status: payload.status,
+    });
+    parent.emitRuntime({
+      type: 'runtime/subagent-progress',
+      sessionId: parent.id,
+      subSessionId: payload.subSessionId,
+      role: payload.role,
+      step: payload.step,
+      toolName: payload.toolName,
+      message: payload.message,
+      status: payload.status,
+    });
+    this.patchRecord(parent.id, payload.subSessionId, {
+      latestStep: payload.message,
+      stepCount: payload.step,
+    });
+    await this.persistIndex(parent.id);
+  }
+
+  /* --------------------------- 索引持久化 --------------------------- */
+
+  /** 读取（并在必要时初始化）某个父会话的子任务索引。 */
+  private async loadIndex(parentSessionId: string): Promise<SubagentRecord[]> {
+    if (this.initialized.has(parentSessionId)) {
+      return this.indexes.get(parentSessionId) ?? [];
+    }
+    this.initialized.add(parentSessionId);
+    const file = this.indexFile(parentSessionId);
+    let records: SubagentRecord[] = [];
+    try {
+      const raw = await fsp.readFile(file, 'utf8');
+      const parsed = JSON.parse(raw) as { records?: SubagentRecord[] };
+      records = Array.isArray(parsed.records) ? parsed.records : [];
+    } catch {
+      records = [];
+    }
+    // 守护进程重启后，遗留的 running 状态一律收敛为 cancelled
+    let changed = false;
+    for (const record of records) {
+      if (record.status === 'running') {
+        record.status = 'cancelled';
+        record.error = '守护进程重启，子任务已中断';
+        record.latestStep = '已中断';
+        record.finishedAt = record.finishedAt ?? new Date().toISOString();
+        changed = true;
+      }
+    }
+    this.indexes.set(parentSessionId, records);
+    if (changed) {
+      await this.persistIndex(parentSessionId);
+    }
+    return records;
+  }
+
+  private indexFile(parentSessionId: string): string {
+    return path.join(
+      this.options.stateRoot,
+      'sessions',
+      parentSessionId,
+      'subagents',
+      'index.json',
+    );
+  }
+
+  private upsertRecord(record: SubagentRecord): void {
+    const list = this.indexes.get(record.parentSessionId) ?? [];
+    const idx = list.findIndex((r) => r.subSessionId === record.subSessionId);
+    if (idx >= 0) list[idx] = record;
+    else list.push(record);
+    this.indexes.set(record.parentSessionId, list);
+  }
+
+  private findRecord(parentSessionId: string, subSessionId: string): SubagentRecord | undefined {
+    return (this.indexes.get(parentSessionId) ?? []).find(
+      (r) => r.subSessionId === subSessionId,
+    );
+  }
+
+  private patchRecord(
+    parentSessionId: string,
+    subSessionId: string,
+    patch: Partial<SubagentRecord>,
+  ): void {
+    const record = this.findRecord(parentSessionId, subSessionId);
+    if (!record) return;
+    Object.assign(record, patch, { updatedAt: new Date().toISOString() });
+  }
+
+  private async finishRecord(
+    parentSessionId: string,
+    subSessionId: string,
+    patch: Partial<SubagentRecord>,
+  ): Promise<void> {
+    this.patchRecord(parentSessionId, subSessionId, {
+      ...patch,
+      finishedAt: new Date().toISOString(),
+    });
+    await this.persistIndex(parentSessionId);
+  }
+
+  /** 原子写入索引文件（0600 权限）。 */
+  private async persistIndex(parentSessionId: string): Promise<void> {
+    const write = async (): Promise<void> => {
+      const records = this.indexes.get(parentSessionId) ?? [];
+      const file = this.indexFile(parentSessionId);
+      await fsp.mkdir(path.dirname(file), { recursive: true });
+      const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+      await fsp.writeFile(
+        tmp,
+        `${JSON.stringify({ updatedAt: new Date().toISOString(), records }, null, 2)}\n`,
+        { mode: 0o600 },
+      );
+      await fsp.rename(tmp, file);
+    };
+    // 串行化写入，避免并发写互相覆盖
+    const next = this.writeChain.then(write, write);
+    this.writeChain = next.catch(() => undefined);
+    await next;
   }
 
   /**

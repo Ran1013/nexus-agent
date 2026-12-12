@@ -102,6 +102,7 @@ import { isSeatbeltAvailable } from '../sandbox/seatbelt.js';
 import { NotFoundError, ValidationError } from '../errors.js';
 import { BrowserSessionManager } from '../browser/BrowserSessionManager.js';
 import { browserTools } from '../tools/builtin/browserTools.js';
+import { subagentControlTools } from '../tools/builtin/subagentControlTools.js';
 
 export interface HarnessHostOptions {
   stateRoot?: string;
@@ -289,7 +290,7 @@ export class HarnessHost implements HostFacade {
         await this.recordUsage(child, usage, 'subagent');
       },
     });
-    for (const tool of [...fileTools, bashTool, askUserTool, planSubmitTool, skillReadTool, spawnSubagentTool, goalManageTool, readAttachmentTool, kbListTool, kbSearchTool, feishuDocListTool, feishuDocReadTool, feishuDocImportTool]) {
+    for (const tool of [...fileTools, bashTool, askUserTool, planSubmitTool, skillReadTool, spawnSubagentTool, goalManageTool, readAttachmentTool, kbListTool, kbSearchTool, feishuDocListTool, feishuDocReadTool, feishuDocImportTool, ...subagentControlTools()]) {
       this.registry.register(tool);
     }
     registerBasicCommands(this.commands);
@@ -478,6 +479,9 @@ export class HarnessHost implements HostFacade {
     } catch {
       /* MCP 连接失败不阻塞启动 */
     }
+
+    // V9：收敛上一轮遗留的 running 子任务状态（守护进程重启后不再显示「运行中」）
+    await host.subagents.init();
 
     await host.loadSessionsFromDisk();
     return host;
@@ -1337,6 +1341,7 @@ export class HarnessHost implements HostFacade {
    */
   async dispose(): Promise<void> {
     await this.browser.dispose();
+    await this.subagents.cancelAll();
   }
 
   async stopSession(sessionId: string): Promise<boolean> {
