@@ -1,0 +1,45 @@
+# Nexus Agent 本地部署（Docker Compose）
+#
+# 安全红线：端口**默认只绑定 127.0.0.1**，绝不把本地 Agent 暴露到公网。
+# 需要对外访问时，请显式改成 "0.0.0.0:4318:4318" 并自行配置反向代理与鉴权。
+
+services:
+  nexus-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: nexus-agent:0.0.11
+    container_name: nexus-agent
+    restart: unless-stopped
+    # 默认仅本机可访问
+    ports:
+      - "127.0.0.1:4318:4318"
+    volumes:
+      # 持久化状态（会话、记忆、技能、配置、密钥）
+      - nexus-data:/data
+    environment:
+      # 容器内数据目录
+      NEXUS_HOME: /data
+      # 监听地址（容器内必须 0.0.0.0 才能被端口映射访问）
+      HOST: 0.0.0.0
+      # 监听端口
+      PORT: "4318"
+      # 守护进程单实例锁
+      NEXUS_DAEMON_PORT: "4318"
+      # 时区（影响 cron 调度）
+      TZ: Asia/Shanghai
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:4318/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  nexus-data:

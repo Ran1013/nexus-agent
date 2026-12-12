@@ -31,6 +31,7 @@ export * from './commands/basicCommands.js';
 export * from './host/Session.js';
 export * from './host/HarnessHost.js';
 export * from './plan/PlanMode.js';
+export * from './deploy/ServiceGenerator.js';
 export * from './skills/SkillLoader.js';
 export * from './skills/SkillManager.js';
 export * from './skills/builtinTemplates.js';

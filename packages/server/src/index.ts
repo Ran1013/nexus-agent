@@ -93,7 +93,8 @@ export async function startDaemon(options: StartDaemonOptions): Promise<RunningD
       });
       const server = serve({
         fetch: app.fetch,
-        hostname: '127.0.0.1',
+        // 默认只绑定本机回环；容器场景通过 HOST=0.0.0.0 显式放开。
+        hostname: process.env['HOST'] ?? process.env['NEXUS_HOST'] ?? '127.0.0.1',
         port,
       });
       await waitForListening(server);
