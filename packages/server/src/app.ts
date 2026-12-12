@@ -681,6 +681,79 @@ export function createApp(options: AppOptions): Hono {
     });
   });
 
+  /* --------------------------- V8 语音代理 --------------------------- */
+
+  /**
+   * V8：语音转写代理（multipart 或 JSON base64）。
+   *
+   * 安全红线：位于 `/api/*` Bearer + Origin 鉴权之下，
+   * 绝不向前端回显任何 Provider apiKey。
+   */
+  app.post('/api/voice/transcribe', async (c) => {
+    const contentType = c.req.header('content-type') ?? '';
+    let audio: Buffer;
+    let mime: string | undefined;
+    let filename: string | undefined;
+    let lang: string | undefined;
+
+    if (contentType.includes('multipart/form-data')) {
+      const form = await c.req.formData();
+      const file = form.get('file');
+      if (!(file instanceof File)) {
+        return c.json({ error: '缺少 file 表单字段' }, 400);
+      }
+      audio = Buffer.from(await file.arrayBuffer());
+      mime = file.type;
+      filename = file.name;
+      const langField = form.get('lang');
+      lang = typeof langField === 'string' && langField.trim() ? langField.trim() : undefined;
+    } else {
+      const body = z
+        .object({
+          base64: z.string().min(1),
+          mime: z.string().optional(),
+          filename: z.string().optional(),
+          lang: z.string().optional(),
+        })
+        .parse(await c.req.json().catch(() => ({})));
+      const payload = body.base64.includes(',')
+        ? body.base64.slice(body.base64.indexOf(',') + 1)
+        : body.base64;
+      audio = Buffer.from(payload, 'base64');
+      mime = body.mime;
+      filename = body.filename;
+      lang = body.lang;
+    }
+
+    const result = await host.voiceService.transcribe({ audio, mime, filename, lang });
+    return c.json(result);
+  });
+
+  /**
+   * V8：语音合成代理（返回音频二进制）。
+   *
+   * 安全红线：`nosniff` + `no-store`，绝不缓存语音内容。
+   */
+  app.post('/api/voice/speak', async (c) => {
+    const body = z
+      .object({
+        text: z.string().min(1),
+        voice: z.string().optional(),
+        rate: z.number().optional(),
+      })
+      .parse(await c.req.json().catch(() => ({})));
+    const result = await host.voiceService.synthesize({
+      text: body.text,
+      voice: body.voice,
+      rate: body.rate,
+    });
+    return c.body(result.audio as unknown as ArrayBuffer, 200, {
+      'Content-Type': result.contentType,
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'no-store',
+    });
+  });
+
   /* --------------------------- V8 飞书云文档 --------------------------- */
 
   /** 列出飞书云空间文件。 */

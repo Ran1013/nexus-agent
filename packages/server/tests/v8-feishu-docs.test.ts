@@ -38,7 +38,7 @@ async function startV8Daemon(options: { withCredentials?: boolean } = {}): Promi
   const stateRoot = tempDir('nexus-v8-srv-state-');
   const workspace = tempDir('nexus-v8-srv-ws-');
   const api = new MockFeishuDocApi([
-    { token: 'd1', name: '季度复盘', type: 'docx', content: '云端正文内容' },
+    { token: 'doc-token-1', name: '季度复盘', type: 'docx', content: '云端正文内容' },
   ]);
   const host = await HarnessHost.create({
     stateRoot,
@@ -94,7 +94,7 @@ describe('V8 服务端：飞书云文档 API', () => {
         hasMore: boolean;
       };
       expect(body.files.length).toBe(1);
-      expect(body.files[0]?.token).toBe('d1');
+      expect(body.files[0]?.token).toBe('doc-token-1');
       expect(body.files[0]?.name).toBe('季度复盘');
       expect(body.hasMore).toBe(false);
     } finally {
@@ -105,7 +105,7 @@ describe('V8 服务端：飞书云文档 API', () => {
   it('GET /api/feishu/docs/:token 返回文档正文', async () => {
     const ctx = await startV8Daemon();
     try {
-      const res = await fetch(`${ctx.base}/api/feishu/docs/d1`, { headers: ctx.auth });
+      const res = await fetch(`${ctx.base}/api/feishu/docs/doc-token-1`, { headers: ctx.auth });
       expect(res.status).toBe(200);
       const body = (await res.json()) as { title: string; text: string; chars: number };
       expect(body.title).toBe('季度复盘');
@@ -122,7 +122,7 @@ describe('V8 服务端：飞书云文档 API', () => {
       const res = await fetch(`${ctx.base}/api/feishu/docs/import`, {
         method: 'POST',
         headers: ctx.auth,
-        body: JSON.stringify({ token: 'd1' }),
+        body: JSON.stringify({ token: 'doc-token-1' }),
       });
       expect(res.status).toBe(201);
       const ref = (await res.json()) as { id: string; kind: string; textChars: number };
@@ -141,7 +141,7 @@ describe('V8 服务端：飞书云文档 API', () => {
         await fetch(`${ctx.base}/api/feishu/docs/import`, {
           method: 'POST',
           headers: ctx.auth,
-          body: JSON.stringify({ token: 'd1' }),
+          body: JSON.stringify({ token: 'doc-token-1' }),
         })
       ).json()) as { id: string };
 
@@ -156,6 +156,25 @@ describe('V8 服务端：飞书云文档 API', () => {
       const created = ctx.api.createdDocs[0];
       expect(created?.title).toBe('导出标题');
       expect(created?.content).toContain('云端正文内容');
+    } finally {
+      await ctx.daemon.close();
+    }
+  });
+
+  it('token 不符合白名单正则时返回 400（防路径穿越与注入）', async () => {
+    const ctx = await startV8Daemon();
+    try {
+      const res = await fetch(`${ctx.base}/api/feishu/docs/${encodeURIComponent('../etc/passwd')}`, {
+        headers: ctx.auth,
+      });
+      expect(res.status).toBe(400);
+
+      const short = await fetch(`${ctx.base}/api/feishu/docs/import`, {
+        method: 'POST',
+        headers: ctx.auth,
+        body: JSON.stringify({ token: 'd1' }),
+      });
+      expect(short.status).toBe(400);
     } finally {
       await ctx.daemon.close();
     }

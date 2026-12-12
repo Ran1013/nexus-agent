@@ -17,6 +17,18 @@ export const VoiceSettingsSchema = z.object({
   pitch: z.number().min(0).max(2).default(1),
   /** 指定音色名（浏览器 speechSynthesis 音色名，null = 系统默认）。 */
   voiceName: z.string().nullable().default(null),
+  /** V8：STT 使用的 Provider id（null = 自动挑选首个可用的 openai 协议 Provider）。 */
+  sttProviderId: z.string().nullable().default(null),
+  /** V8：STT 模型名（默认 whisper-1）。 */
+  sttModel: z.string().default('whisper-1'),
+  /** V8：TTS 使用的 Provider id（null = 自动挑选）。 */
+  ttsProviderId: z.string().nullable().default(null),
+  /** V8：TTS 模型名（默认 tts-1）。 */
+  ttsModel: z.string().default('tts-1'),
+  /** V8：TTS 音色（默认 alloy）。 */
+  ttsVoice: z.string().default('alloy'),
+  /** V8：服务端语音不可用时是否回退浏览器原生语音。 */
+  fallbackBrowserSpeech: z.boolean().default(true),
 });
 export type VoiceSettings = z.infer<typeof VoiceSettingsSchema>;
 

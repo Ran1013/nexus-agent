@@ -89,6 +89,7 @@ export * from './usage/BudgetGuard.js';
 export * from './knowledge/Tokenizer.js';
 export * from './knowledge/Chunker.js';
 export * from './knowledge/KnowledgeStore.js';
+export * from './voice/VoiceService.js';
 export * from './tools/builtin/knowledgeTools.js';
 export * from './tools/builtin/feishuDocTools.js';
 export * from './commands/feishuCommands.js';

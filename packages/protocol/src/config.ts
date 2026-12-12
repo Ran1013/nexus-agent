@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { PermissionPresetSchema } from './permissions.js';
 import { BudgetConfigSchema, ModelRoutingConfigSchema } from './usage.js';
+import { VoiceSettingsSchema } from './voice.js';
 
 export const ModelDescriptorSchema = z.object({
   id: z.string(),
@@ -93,6 +94,8 @@ export const SettingsSchema = z.object({
   modelRouting: ModelRoutingConfigSchema.default({}),
   /** V5：分级预算上限（会话费用 / 会话 Token / 每日费用）。 */
   budget: BudgetConfigSchema.default({}),
+  /** V8：语音（STT / TTS）设置。 */
+  voice: VoiceSettingsSchema.optional(),
 });
 export type Settings = z.infer<typeof SettingsSchema>;
 

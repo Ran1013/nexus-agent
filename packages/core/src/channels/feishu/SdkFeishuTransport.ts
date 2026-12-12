@@ -255,6 +255,28 @@ async downloadMessageImage(
     return { buffer: Buffer.concat(chunks), mime: 'image/png' };
   }
 
+  /** V8：下载入站消息资源（图片 / 文件）。 */
+  async downloadMessageResource(
+    messageId: string,
+    fileKey: string,
+    type: 'image' | 'file',
+  ): Promise<{ buffer: Buffer; mime?: string }> {
+    if (type === 'image') {
+      return this.downloadMessageImage(messageId, fileKey);
+    }
+    const client = this.requireClient();
+    const response = await client.im.v1.messageResource.get({
+      path: { message_id: messageId, file_key: fileKey },
+      params: { type: 'file' },
+    });
+    const stream = response.getReadableStream();
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream) {
+      chunks.push(Buffer.from(chunk as Buffer));
+    }
+    return { buffer: Buffer.concat(chunks), mime: undefined };
+  }
+
   private requireClient(): Client {
     if (!this.client) throw new Error('飞书传输层尚未连接');
     return this.client;
@@ -278,6 +300,8 @@ async downloadMessageImage(
       msgType: message.message_type ?? 'text',
       text: parsed.text,
       imageKeys: parsed.imageKeys,
+      ...(parsed.fileKey ? { fileKey: parsed.fileKey } : {}),
+      ...(parsed.fileName ? { fileName: parsed.fileName } : {}),
       raw: data,
     });
   }
@@ -317,6 +341,10 @@ export function parseFeishuCardEvent(data: FeishuCardEvent): FeishuCardAction {
 interface ParsedContent {
   text: string;
   imageKeys: string[];
+  /** V8：文件消息的 file_key。 */
+  fileKey?: string;
+  /** V8：文件消息的文件名。 */
+  fileName?: string;
 }
 
 /**
@@ -339,6 +367,16 @@ export function parseMessageContent(msgType: string, content: string): ParsedCon
   if (msgType === 'image') {
     const imageKey = String(json['image_key'] ?? '');
     return { text: '', imageKeys: imageKey ? [imageKey] : [] };
+  }
+  if (msgType === 'file') {
+    const fileKey = String(json['file_key'] ?? '');
+    const fileName = String(json['file_name'] ?? '');
+    return {
+      text: '',
+      imageKeys: [],
+      ...(fileKey ? { fileKey } : {}),
+      ...(fileName ? { fileName } : {}),
+    };
   }
   if (msgType === 'post') {
     return parsePostContent(json);

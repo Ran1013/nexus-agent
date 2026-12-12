@@ -3,6 +3,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import {
   MAX_ATTACHMENTS_PER_MESSAGE,
+  MAX_DOCUMENT_BYTES,
   type ApprovalDecision,
   type FeishuChannelConfig,
   type MessageOrigin,
@@ -74,6 +75,8 @@ interface FeishuBindings {
 
 /** 已处理消息 id 的 LRU 容量。 */
 const MESSAGE_LRU_CAPACITY = 1000;
+/** V8：飞书聊天直收文件的体积上限（20 MB，与文档附件一致）。 */
+export const MAX_FEISHU_FILE_BYTES = MAX_DOCUMENT_BYTES;
 /** 被拒访问者记录保留条数。 */
 const REJECTED_SENDER_CAPACITY = 10;
 
@@ -244,8 +247,36 @@ export class FeishuChannelAdapter implements ChannelAdapter {
       if (handled) return;
     }
 
-    // 图片与富文本：下载入库后连同文本一起提交
+    // V8：飞书直接发来的文档：下载后走 V6 魔数校验与纯 TS 提取，再作为附件入库
     const attachmentIds: string[] = [];
+    let fileHint = '';
+    if (message.fileKey) {
+      const fileName = message.fileName?.trim() || `${message.fileKey}`;
+      try {
+        const { buffer } = await this.requireTransport().downloadMessageResource(
+          message.messageId,
+          message.fileKey,
+          'file',
+        );
+        if (buffer.length > MAX_FEISHU_FILE_BYTES) {
+          await this.reply(
+            message.chatId,
+            `文件 ${fileName} 超过 ${Math.floor(MAX_FEISHU_FILE_BYTES / 1024 / 1024)} MB 上限，未能接收。`,
+          );
+        } else {
+          const ref = await this.options.host.attachmentStore.save({
+            raw: buffer,
+            name: fileName,
+          });
+          attachmentIds.push(ref.id);
+          fileHint = `用户通过飞书发送了文档：${fileName}`;
+        }
+      } catch (err) {
+        await this.reply(message.chatId, `文件接收失败：${(err as Error).message}`);
+      }
+    }
+
+    // 图片与富文本：下载入库后连同文本一起提交
     for (const imageKey of message.imageKeys.slice(0, MAX_ATTACHMENTS_PER_MESSAGE)) {
       try {
         const { buffer, mime } = await this.requireTransport().downloadMessageImage(
@@ -266,7 +297,8 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     const sessionId = await this.resolveSession(message.chatId);
     if (!sessionId) return;
 
-    await this.options.host.submit(sessionId, text, {
+    const finalText = text.trim().length > 0 ? text : fileHint;
+    await this.options.host.submit(sessionId, finalText, {
       attachmentIds,
       origin: {
         channel: 'feishu',

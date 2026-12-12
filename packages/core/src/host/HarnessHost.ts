@@ -47,6 +47,7 @@ import { registerSessionCommands } from '../commands/sessionCommands.js';
 import { registerKnowledgeCommand } from '../commands/knowledgeCommands.js';
 import { kbListTool, kbSearchTool } from '../tools/builtin/knowledgeTools.js';
 import { KnowledgeStore } from '../knowledge/KnowledgeStore.js';
+import { VoiceService } from '../voice/VoiceService.js';
 import { FeishuDocService } from '../channels/feishu/FeishuDocService.js';
 import { createLazyFeishuDocApi } from '../channels/feishu/FeishuDocApi.js';
 import type { FeishuDocApi } from '../channels/feishu/FeishuDocApi.js';
@@ -175,6 +176,8 @@ export class HarnessHost implements HostFacade {
   readonly knowledgeStore: KnowledgeStore;
   /** V8：飞书云文档互通服务（凭据惰性解析）。 */
   readonly feishuDocs: FeishuDocService;
+  /** V8：OpenAI 兼容语音服务（STT / TTS）。 */
+  readonly voiceService: VoiceService;
   /** V3：外部通道管理器（飞书等）。 */
   readonly channels: ChannelManager;
   /** V4：零侵入影子快照管理器。 */
@@ -350,6 +353,11 @@ export class HarnessHost implements HostFacade {
     this.knowledgeStore = new KnowledgeStore({ rootDir: this.paths.knowledgeDir });
 
     /* --------------------------- V8 飞书云文档 --------------------------- */
+
+    this.voiceService = new VoiceService({
+      getSettings: () => this.config.readSettings(),
+      getProviders: () => Object.values(this.config.readProviders()),
+    });
 
     this.feishuDocs = new FeishuDocService({
       // 凭据惰性解析：配置了就能用，没配置时给出明确中文提示

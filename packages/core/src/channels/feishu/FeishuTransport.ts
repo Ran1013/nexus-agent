@@ -19,6 +19,10 @@ export interface FeishuInboundMessage {
   text: string;
   /** 图片的 image_key 列表（image 类型 1 个，post 最多 4 个）。 */
   imageKeys: string[];
+  /** V8：文件消息的 file_key（msg_type === 'file'）。 */
+  fileKey?: string;
+  /** V8：文件消息的文件名。 */
+  fileName?: string;
   /** 原始事件（供卡片动作使用）。 */
   raw?: unknown;
 }
@@ -61,6 +65,16 @@ export interface FeishuTransport {
   updateCard(messageId: string, cardJson: Record<string, unknown>): Promise<void>;
   /** 下载入站图片二进制。 */
   downloadMessageImage(messageId: string, imageKey: string): Promise<{ buffer: Buffer; mime?: string }>;
+  /**
+   * V8：下载入站消息资源（图片 / 文件）。
+   *
+   * `type` 决定飞书资源类型：'image' 走图片资源，'file' 走文件资源。
+   */
+  downloadMessageResource(
+    messageId: string,
+    fileKey: string,
+    type: 'image' | 'file',
+  ): Promise<{ buffer: Buffer; mime?: string }>;
 }
 
 /* --------------------------- Mock 传输层 --------------------------- */
@@ -137,6 +151,25 @@ export class MockFeishuTransport implements FeishuTransport {
     const found = this.images.get(imageKey);
     if (!found) throw new Error(`Mock 图片不存在：${imageKey}`);
     return found;
+  }
+
+  /** V8：Mock 文件资源仓库（file_key → 二进制）。 */
+  readonly files = new Map<string, { buffer: Buffer; mime?: string }>();
+
+  async downloadMessageResource(
+    messageId: string,
+    fileKey: string,
+    type: 'image' | 'file',
+  ): Promise<{ buffer: Buffer; mime?: string }> {
+    this.downloaded.push({ messageId, imageKey: fileKey });
+    if (type === 'image') {
+      const found = this.images.get(fileKey);
+      if (!found) throw new Error(`Mock 图片不存在：${fileKey}`);
+      return found;
+    }
+    const file = this.files.get(fileKey);
+    if (!file) throw new Error(`Mock 文件不存在：${fileKey}`);
+    return file;
   }
 
   /* -------------------------- 测试辅助方法 -------------------------- */
