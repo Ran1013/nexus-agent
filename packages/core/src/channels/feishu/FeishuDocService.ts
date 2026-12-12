@@ -149,6 +149,16 @@ export class FeishuDocService {
     return this.api.createDoc(docTitle, sanitizeExportText(text));
   }
 
+  /**
+   * 直接新建云文档并写入正文（正文先脱敏）。
+   *
+   * 用于 V10 定时任务 / Webhook 的主动推送：正文可能包含模型产出，
+   * 推送到外部平台前必须去掉密钥、密文与私钥块。
+   */
+  async createDoc(title: string, content: string): Promise<{ documentId: string; url?: string }> {
+    return this.api.createDoc(title, sanitizeExportText(content));
+  }
+
   /** 读取附件的完整提取文本（分页拼接）。 */
   private async readFullText(attachmentId: string): Promise<string> {
     const parts: string[] = [];

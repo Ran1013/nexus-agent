@@ -77,6 +77,12 @@ export interface ChannelAdapter {
     assistantText: string;
     originChannel?: string;
   }): Promise<void>;
+  /**
+   * V10：主动推送到指定群聊（定时任务 / Webhook 的结果推送）。
+   *
+   * 返回落地凭据（消息 id）；无法投递时返回空串。
+   */
+  pushToChat?(chatId: string, text: string): Promise<string>;
 }
 
 export interface StepContextMessage {

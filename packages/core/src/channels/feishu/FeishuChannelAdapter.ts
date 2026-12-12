@@ -593,6 +593,34 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     await this.reply(chatId, text);
   }
 
+  /**
+   * 主动推送文本到指定群聊（V10 定时任务 / Webhook 推送用）。
+   *
+   * 返回首条消息的 message id（作为推送落地的凭据）；群聊为空时返回空串。
+   */
+  async sendToChat(chatId: string, text: string): Promise<string> {
+    if (!chatId) return '';
+    let firstMessageId = '';
+    for (const chunk of splitText(text)) {
+      try {
+        const { messageId } = await this.requireTransport().sendText(
+          { receiveIdType: 'chat_id', receiveId: chatId },
+          chunk,
+        );
+        if (!firstMessageId) firstMessageId = messageId;
+      } catch (err) {
+        this.lastError = (err as Error).message;
+        this.emitStatus();
+      }
+    }
+    return firstMessageId;
+  }
+
+  /** 通道扩展点的主动推送入口（V10 定时任务 / Webhook 结果推送）。 */
+  async pushToChat(chatId: string, text: string): Promise<string> {
+    return this.sendToChat(chatId, text);
+  }
+
   /** 发送文本到指定 chat（超长时按换行安全分片）。 */
   async reply(chatId: string, text: string): Promise<void> {
     if (!chatId) return;

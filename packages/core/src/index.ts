@@ -40,6 +40,8 @@ export * from './tools/builtin/readAttachmentTool.js';
 export * from './tools/builtin/spawnSubagentTool.js';
 export * from './goal/GoalDriver.js';
 export * from './cron/CronScheduler.js';
+export * from './cron/CronRunStore.js';
+export * from './cron/WebhookStore.js';
 export * from './plugins/types.js';
 export * from './plugins/PluginRegistry.js';
 export * from './plugins/examples/sessionStatsPlugin.js';

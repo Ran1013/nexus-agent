@@ -8,6 +8,9 @@ import type {
   SessionEnvironment,
   SessionView,
   SshProfile,
+  CronRunRecord,
+  CronTask,
+  WebhookConfig,
 } from '@nexus/protocol';
 import { nexusPaths, resolveStateRoot, sessionDir, type NexusPaths } from '../paths.js';
 import { ConfigStore } from '../config/ConfigStore.js';
@@ -15,7 +18,7 @@ import { SecretSealer } from '../security/SecretSealer.js';
 import { JsonlSessionLog } from '../session/JsonlSessionLog.js';
 import { projectSessionView, projectSessionSummary } from '../session/SessionProjector.js';
 import { forkSessionEvents } from '../session/SessionForker.js';
-import { exportSessionMarkdown as renderSessionMarkdown } from '../session/SessionExporter.js';
+import { exportSessionMarkdown as renderSessionMarkdown, sanitizeExportText } from '../session/SessionExporter.js';
 import { LocalExecutionEnvironment } from '../env/LocalExecutionEnvironment.js';
 import type { ExecutionEnvironment } from '../env/types.js';
 import { knownRemoteHomeOf, resolveEffectiveWorkspaceRoot } from '../env/types.js';
@@ -73,7 +76,9 @@ import { spawnSubagentTool } from '../tools/builtin/spawnSubagentTool.js';
 import { goalManageTool } from '../tools/builtin/goalManageTool.js';
 import { readAttachmentTool } from '../tools/builtin/readAttachmentTool.js';
 import { GoalDriver } from '../goal/GoalDriver.js';
-import { CronScheduler } from '../cron/CronScheduler.js';
+import { CronScheduler, type CronTriggerOutcome } from '../cron/CronScheduler.js';
+import { CronRunStore } from '../cron/CronRunStore.js';
+import { WebhookStore } from '../cron/WebhookStore.js';
 import { PluginRegistry } from '../plugins/PluginRegistry.js';
 import { createSessionStatsPlugin } from '../plugins/examples/sessionStatsPlugin.js';
 import { MemoryPlugin } from '../plugins/builtin/memoryPlugin.js';
@@ -197,6 +202,10 @@ export class HarnessHost implements HostFacade {
   readonly budgetGuard: BudgetGuard;
   /** V9：浏览器会话管理器（纯 TS CDP 驱动）。 */
   readonly browser: BrowserSessionManager;
+  /** V10：Cron 运行历史仓库（JSONL 持久化）。 */
+  readonly cronRuns: CronRunStore;
+  /** V10：入站 Webhook 仓库（密钥 nx1: 加密存储）。 */
+  readonly webhooks: WebhookStore;
   /** V5：会话预算快照缓存（投影进会话视图）。 */
   private readonly usageSnapshots = new Map<string, SessionBudgetSnapshot>();
 
@@ -309,9 +318,20 @@ export class HarnessHost implements HostFacade {
       defaultMaxRounds: 50,
     });
 
+    this.cronRuns = new CronRunStore({ stateRoot: this.stateRoot });
+    this.webhooks = new WebhookStore({
+      stateRoot: this.stateRoot,
+      sealer: new SecretSealer(this.paths.localKeyFile),
+    });
+
     this.cron = new CronScheduler({
       config: this.config,
+      runStore: this.cronRuns,
       trigger: (task) => this.triggerCronTask(task),
+      deliver: {
+        sendChat: (chatId, text) => this.deliverToFeishuChat(chatId, text),
+        createDoc: (title, content) => this.deliverToFeishuDoc(title, content),
+      },
     });
 
   /* --------------------------- V2 记忆与复盘 --------------------------- */
@@ -733,7 +753,7 @@ export class HarnessHost implements HostFacade {
     workspacePath: string | null;
     sessionId: string | null;
     permissionPreset: 'read-only' | 'workspace-write' | 'danger-full-access';
-  }): Promise<void> {
+  }): Promise<CronTriggerOutcome> {
     let session = task.sessionId ? this.getSession(task.sessionId) : undefined;
     if (!session) {
       session = await this.createSession({
@@ -744,7 +764,92 @@ export class HarnessHost implements HostFacade {
       await this.setPermissionPreset(session, task.permissionPreset);
     }
     await this.runTurn(session.id, task.prompt, 'cron');
+    return { sessionId: session.id, summary: this.latestAssistantText(session) };
   }
+
+  /** 取会话最近一条 assistant 消息正文（运行摘要来源）。 */
+  private latestAssistantText(session: Session): string {
+    for (let i = session.events.length - 1; i >= 0; i -= 1) {
+      const event = session.events[i];
+      if (!event) continue;
+      if (event.type === 'assistant/message') return event.content;
+      if (event.type === 'turn/start') break;
+    }
+    return '';
+  }
+
+  /* --------------------------- V10 主动推送 --------------------------- */
+
+  /**
+   * 主动推送到飞书群聊。
+   *
+   * 铁律：正文先脱敏（去掉 sk- / Bearer / nx1: / PEM 私钥），
+   * 且通道未连接时返回空串（绝不抛错打断调用方）。
+   */
+  private async deliverToFeishuChat(chatId: string, text: string): Promise<string> {
+    const safe = sanitizeExportText(text);
+    for (const adapter of this.channels.list()) {
+      if (adapter.id !== 'feishu' || !adapter.pushToChat) continue;
+      try {
+        return await adapter.pushToChat(chatId, safe);
+      } catch {
+        return '';
+      }
+    }
+    return '';
+  }
+
+  /** 主动创建飞书云文档（正文先脱敏）。 */
+  private async deliverToFeishuDoc(title: string, content: string): Promise<string> {
+    try {
+      const doc = await this.feishuDocs.createDoc(title, content);
+      return doc.url ?? doc.documentId;
+    } catch {
+      return '';
+    }
+  }
+
+  /* --------------------------- V10 入站 Webhook ----------------------- */
+
+  /**
+   * 处理一次已通过校验的入站 Webhook 触发。
+   *
+   * 铁律：审批策略固定 never（无人值守绝不阻塞挂死）。
+   */
+  async triggerWebhook(hook: WebhookConfig, payload: unknown): Promise<CronRunRecord> {
+    const prompt = WebhookStore.renderPromptTemplate(hook.promptTemplate, payload);
+    const created = await this.createSession({
+      mode: hook.workspacePath ? 'build' : 'chat',
+      workspacePath: hook.workspacePath ?? undefined,
+      title: `Webhook：${hook.name}`,
+    });
+    await this.setPermissionPreset(created, hook.permissionPreset);
+    await this.runTurn(created.id, prompt, 'cron', { recordUserMessage: true });
+
+    const task: CronTask = {
+      id: hook.id,
+      name: hook.name,
+      cronExpr: '0 0 * * *',
+      prompt,
+      workspacePath: hook.workspacePath,
+      sessionId: created.id,
+      permissionPreset: hook.permissionPreset,
+      enabled: hook.enabled,
+      createdAt: hook.createdAt,
+      lastRunAt: null,
+      lastStatus: null,
+      lastDurationMs: null,
+      lastMessage: null,
+      maxRetries: 0,
+      retryDelayMs: 5000,
+      delivery: hook.delivery,
+    };
+    return this.cron.runWebhook(task, {
+      sessionId: created.id,
+      summary: this.latestAssistantText(created),
+    });
+  }
+
     /* --------------------------- V5 用量与预算 --------------------------- */
 
   /**
@@ -1342,6 +1447,9 @@ export class HarnessHost implements HostFacade {
   async dispose(): Promise<void> {
     await this.browser.dispose();
     await this.subagents.cancelAll();
+    // V10：停掉定时器并清理 Webhook 限流窗口（零孤儿定时器）
+    this.cron.stop();
+    this.webhooks.dispose();
   }
 
   async stopSession(sessionId: string): Promise<boolean> {
