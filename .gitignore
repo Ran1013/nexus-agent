@@ -12,3 +12,6 @@ pnpm-lock.yaml.stale
 
 # 本地 Cargo 缓存（沙箱环境下 ~/.cargo 不可写时的本地缓存目录）
 .cargo-home/
+
+# Tauri 构建时生成的 schema（由 tauri-build 自动产出）
+apps/desktop/src-tauri/gen/

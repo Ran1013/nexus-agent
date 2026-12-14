@@ -4729,6 +4729,260 @@ fs.rmSync(v7Outside, { recursive: true, force: true });
       `存在=${fs.existsSync(v11StatePath)} 权限=${v11Mode.toString(8)}`,
     );
   }
+
+  /* ================= V12：Tauri 2.0 桌面客户端 ================= */
+
+  const v12DesktopDir = path.join(root, 'apps', 'desktop');
+  const v12TauriDir = path.join(v12DesktopDir, 'src-tauri');
+
+  /* ---------- V12-1：桌面端包定义合法且无原生/重型依赖 ---------- */
+  {
+    const v12PkgPath = path.join(v12DesktopDir, 'package.json');
+    const v12Exists = fs.existsSync(v12PkgPath);
+    const v12Pkg = v12Exists ? JSON.parse(fs.readFileSync(v12PkgPath, 'utf8')) : {};
+    const v12Deps = {
+      ...(v12Pkg.dependencies ?? {}),
+      ...(v12Pkg.devDependencies ?? {}),
+    };
+    const v12Forbidden = [
+      'better-sqlite3',
+      'sqlite3',
+      'sharp',
+      'node-pty',
+      'playwright',
+      'playwright-core',
+      'puppeteer',
+      'ws',
+      'ssh2',
+      'nexe',
+    ];
+    const v12Hits = Object.keys(v12Deps).filter((name) => v12Forbidden.includes(name));
+    check(
+      'V12 apps/desktop/package.json 存在、版本为 0.0.12 且无原生/重型依赖',
+      v12Exists && v12Pkg.version === '0.0.12' && v12Hits.length === 0,
+      `存在=${v12Exists} 版本=${String(v12Pkg.version)} 命中=${v12Hits.join(',') || '无'}`,
+    );
+  }
+
+  /* ---------- V12-2：Sidecar 打包产物存在且 --version 冒烟通过 ---------- */
+  {
+    const v12Bundle = path.join(v12DesktopDir, 'dist', 'nexus-daemon.cjs');
+    let v12Smoke = '';
+    let v12SmokeOk = false;
+    if (fs.existsSync(v12Bundle)) {
+      try {
+        // --version 立即退出，不监听端口、不读写任何状态目录。
+        v12Smoke = execFileSync(process.execPath, [v12Bundle, '--version'], {
+          encoding: 'utf8',
+          timeout: 30_000,
+        });
+        v12SmokeOk = v12Smoke.includes('"version":"0.0.12"');
+      } catch (err) {
+        v12Smoke = `执行失败：${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+    check(
+      'V12 apps/desktop/dist/nexus-daemon.cjs 存在且 --version 冒烟返回 0.0.12',
+      fs.existsSync(v12Bundle) && v12SmokeOk,
+      `存在=${fs.existsSync(v12Bundle)} 输出=${v12Smoke.trim().slice(0, 120) || '无'}`,
+    );
+  }
+
+  /* ---------- V12-3：Web 静态资源已同步到 Tauri 资源目录 ---------- */
+  {
+    const v12WebIndex = path.join(v12TauriDir, 'resources', 'web-dist', 'index.html');
+    check(
+      'V12 apps/desktop/src-tauri/resources/web-dist/index.html 已同步',
+      fs.existsSync(v12WebIndex),
+      `存在=${fs.existsSync(v12WebIndex)}`,
+    );
+  }
+
+  /* ---------- V12-4：tauri.conf.json 合法且配置齐全 ---------- */
+  {
+    const v12ConfPath = path.join(v12TauriDir, 'tauri.conf.json');
+    let v12Conf = null;
+    let v12ConfOk = false;
+    let v12ConfDetail = '配置缺失';
+    if (fs.existsSync(v12ConfPath)) {
+      try {
+        v12Conf = JSON.parse(fs.readFileSync(v12ConfPath, 'utf8'));
+        const v12Targets = v12Conf?.bundle?.targets ?? [];
+        v12ConfOk =
+          v12Conf.version === '0.0.12' &&
+          v12Conf.productName === 'Nexus Agent' &&
+          Array.isArray(v12Conf?.bundle?.externalBin) &&
+          v12Conf.bundle.externalBin.includes('binaries/nexus-daemon') &&
+          Boolean(v12Conf?.bundle?.resources) &&
+          v12Targets.includes('dmg') &&
+          v12Targets.includes('nsis');
+        v12ConfDetail = `版本=${String(v12Conf.version)} 目标=${v12Targets.join('/')}`;
+      } catch (err) {
+        v12ConfDetail = `JSON 非法：${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+    check(
+      'V12 tauri.conf.json 合法、版本 0.0.12、配置 externalBin/resources/dmg/nsis',
+      v12ConfOk,
+      v12ConfDetail,
+    );
+  }
+
+  /* ---------- V12-5：Rust 宿主含 Windows 防黑框与优雅停机 ---------- */
+  {
+    const v12MainPath = path.join(v12TauriDir, 'src', 'main.rs');
+    const v12DaemonPath = path.join(v12TauriDir, 'src', 'daemon.rs');
+    const v12Main = fs.existsSync(v12MainPath) ? fs.readFileSync(v12MainPath, 'utf8') : '';
+    const v12Daemon = fs.existsSync(v12DaemonPath) ? fs.readFileSync(v12DaemonPath, 'utf8') : '';
+    const v12Windows =
+      v12Main.includes('windows_subsystem = "windows"') &&
+      v12Daemon.includes('0x0800_0000') &&
+      v12Daemon.includes('CREATE_NO_WINDOW');
+    const v12Graceful =
+      v12Daemon.includes('daemon.stop') &&
+      v12Daemon.includes('SHUTDOWN_TIMEOUT') &&
+      v12Daemon.includes('child.kill()');
+    check(
+      'V12 main.rs 含 windows_subsystem="windows"，daemon.rs 含 CREATE_NO_WINDOW 与 daemon.stop 优雅停机',
+      v12Windows && v12Graceful,
+      `防黑框=${v12Windows} 优雅停机=${v12Graceful}`,
+    );
+  }
+
+  /* ---------- V12-6：启动过渡页存在且无外链 CDN ---------- */
+  {
+    const v12SplashPath = path.join(v12DesktopDir, 'splash', 'index.html');
+    const v12Splash = fs.existsSync(v12SplashPath) ? fs.readFileSync(v12SplashPath, 'utf8') : '';
+    const v12External = [...v12Splash.matchAll(/https?:\/\/[^\s"'<>)]+/g)].map((m) => m[0]);
+    check(
+      'V12 splash/index.html 存在且零外链 CDN',
+      fs.existsSync(v12SplashPath) && v12External.length === 0,
+      `存在=${fs.existsSync(v12SplashPath)} 外链=${v12External.join(',') || '无'}`,
+    );
+  }
+
+  /* ---------- V12-7：双端 CI 与发布工作流存在且覆盖 macOS / Windows ---------- */
+  {
+    const v12CiPath = path.join(root, '.github', 'workflows', 'ci.yml');
+    const v12ReleasePath = path.join(root, '.github', 'workflows', 'desktop-release.yml');
+    const v12Ci = fs.existsSync(v12CiPath) ? fs.readFileSync(v12CiPath, 'utf8') : '';
+    const v12Release = fs.existsSync(v12ReleasePath)
+      ? fs.readFileSync(v12ReleasePath, 'utf8')
+      : '';
+    const v12CiOk =
+      v12Ci.includes('macos-latest') &&
+      v12Ci.includes('windows-latest') &&
+      v12Ci.includes('ubuntu-latest') &&
+      v12Ci.includes('verify-delivery.mjs');
+    const v12ReleaseOk =
+      v12Release.includes('macos-latest') &&
+      v12Release.includes('windows-latest') &&
+      v12Release.includes('aarch64-apple-darwin') &&
+      v12Release.includes('x86_64-pc-windows-msvc') &&
+      v12Release.includes('tauri-action');
+    check(
+      'V12 .github/workflows/ci.yml 与 desktop-release.yml 存在且覆盖 macOS / Windows 双端矩阵',
+      v12CiOk && v12ReleaseOk,
+      `ci=${v12CiOk} release=${v12ReleaseOk}`,
+    );
+  }
+
+  /* ---------- V12-8：桌面端源码零占位实现 ---------- */
+  {
+    const v12Patterns = [
+      /TODO/,
+      /FIXME/,
+      /HACK/,
+      /\bXXX\b/,
+      /Not implemented/,
+      /not implemented/,
+    ];
+    const v12Hits = [];
+    const v12Scan = (dir) => {
+      if (!fs.existsSync(dir)) return;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'target') continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          v12Scan(full);
+          continue;
+        }
+        if (!/\.(ts|tsx|rs|mjs|js|json|html)$/.test(entry.name)) continue;
+        const text = fs.readFileSync(full, 'utf8');
+        for (const pattern of v12Patterns) {
+          if (pattern.test(text)) v12Hits.push(`${path.relative(root, full)}:${pattern.source}`);
+        }
+      }
+    };
+    v12Scan(v12DesktopDir);
+    check(
+      'V12 apps/desktop 全量源码零 TODO / FIXME / HACK / XXX / Not implemented',
+      v12Hits.length === 0,
+      `命中=${v12Hits.join(',') || '无'}`,
+    );
+  }
+
+  /* ---------- V12-9：Rust 单元测试（无 cargo 或无 Sidecar 二进制时 [SKIP]） ---------- */
+  {
+    const v12Cargo = (() => {
+      for (const dir of (process.env['PATH'] ?? '').split(path.delimiter)) {
+        if (!dir) continue;
+        const candidate = path.join(dir, 'cargo');
+        if (fs.existsSync(candidate)) return candidate;
+      }
+      return null;
+    })();
+    const v12Triple =
+      process.platform === 'darwin'
+        ? process.arch === 'arm64'
+          ? 'aarch64-apple-darwin'
+          : 'x86_64-apple-darwin'
+        : process.platform === 'win32'
+          ? 'x86_64-pc-windows-msvc'
+          : 'x86_64-unknown-linux-gnu';
+    const v12Sidecar = path.join(
+      v12TauriDir,
+      'binaries',
+      `nexus-daemon-${v12Triple}${process.platform === 'win32' ? '.exe' : ''}`,
+    );
+    if (!v12Cargo) {
+      check('[SKIP] V12 Rust 单元测试（本机未安装 cargo）', true, 'cargo 不存在');
+    } else if (!fs.existsSync(v12Sidecar)) {
+      check(
+        '[SKIP] V12 Rust 单元测试（未生成 Sidecar 二进制，Tauri 构建需要它）',
+        true,
+        `缺少 ${path.relative(root, v12Sidecar)}`,
+      );
+    } else {
+      // 只用 --offline：门禁必须完全离线，缺少缓存时按 [SKIP] 处理，不阻断 JS 门禁。
+      const v12LocalCargoHome = path.join(root, '.cargo-home');
+      const v12Env = {
+        ...process.env,
+        CARGO_HOME: fs.existsSync(v12LocalCargoHome) ? v12LocalCargoHome : process.env['CARGO_HOME'],
+      };
+      let v12CargoOut = '';
+      let v12CargoOk = false;
+      try {
+        v12CargoOut = execFileSync(
+          v12Cargo,
+          ['test', '--offline', '--manifest-path', path.join(v12TauriDir, 'Cargo.toml')],
+          { encoding: 'utf8', timeout: 900_000, env: v12Env, stdio: ['ignore', 'pipe', 'pipe'] },
+        );
+        v12CargoOk = v12CargoOut.includes('test result: ok');
+      } catch (err) {
+        v12CargoOut = `${err instanceof Error ? err.message : String(err)}\n${
+          err?.stdout ?? ''
+        }`;
+      }
+      check(
+        'V12 Rust 宿主单元测试通过（cargo test --offline）',
+        v12CargoOk,
+        v12CargoOk
+          ? 'cargo test 通过'
+          : `cargo test 未通过：${v12CargoOut.trim().split('\n').slice(-3).join(' ').slice(0, 300)}`,
+      );
+    }
+  }
 }
 
 // 5. 停止守护进程
