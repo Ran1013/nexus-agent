@@ -269,6 +269,8 @@ export const HealthResponseSchema = z.object({
   ok: z.literal(true),
   version: z.string(),
   pid: z.number().int(),
+  /** V12：实际监听端口（桌面端健康探针需要它定位本地引擎）。 */
+  port: z.number().int(),
   startedAt: z.string(),
 });
 export type HealthResponse = z.infer<typeof HealthResponseSchema>;

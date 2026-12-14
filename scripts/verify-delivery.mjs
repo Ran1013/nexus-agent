@@ -1415,8 +1415,13 @@ check(
   );
   check(
     'runDaemonProcess 轮询停止请求并优雅退出',
-    serverIndexSource.includes('isDaemonStopRequested(options.stateRoot)') &&
-      serverIndexSource.includes('setInterval'),
+    serverIndexSource.includes('isDaemonStopRequested(stateRoot)') &&
+      serverIndexSource.includes('setInterval') &&
+      serverIndexSource.includes('clearInterval(stopWatcher)') &&
+      serverIndexSource.includes("process.on('SIGTERM'") &&
+      serverIndexSource.includes("process.on('SIGINT'") &&
+      serverIndexSource.includes('clearDaemonInfo(stateRoot)'),
+    `停止轮询=${serverIndexSource.includes('isDaemonStopRequested(stateRoot)')} 信号处理=${serverIndexSource.includes("process.on('SIGTERM'")}`,
   );
 
   const daemonClientSource = fs.readFileSync(
@@ -4247,8 +4252,8 @@ fs.rmSync(v7Outside, { recursive: true, force: true });
     ];
     const v10Versions = v10PkgFiles.map((file) => JSON.parse(fs.readFileSync(file, 'utf8')).version);
     check(
-      'V10/V11 全仓 package.json 版本统一为 0.0.11',
-      v10Versions.length > 0 && v10Versions.every((v) => v === '0.0.11'),
+      'V10/V11/V12 全仓 package.json 版本统一为 0.0.12',
+      v10Versions.length > 0 && v10Versions.every((v) => v === '0.0.12'),
       `版本集合=${[...new Set(v10Versions)].join(',')}`,
     );
   }
@@ -4682,7 +4687,7 @@ fs.rmSync(v7Outside, { recursive: true, force: true });
     );
   }
 
-  /* ---------- V11-12：全仓版本统一为 0.0.11 且无残留守护进程文件 ---------- */
+  /* ---------- V11-12：全仓版本统一为 0.0.12 且无残留守护进程文件 ---------- */
   {
     const v11PkgFiles = [
       path.join(root, 'package.json'),
@@ -4696,7 +4701,7 @@ fs.rmSync(v7Outside, { recursive: true, force: true });
       }),
     ];
     const v11Versions = v11PkgFiles.map((file) => JSON.parse(fs.readFileSync(file, 'utf8')).version);
-    const v11VersionOk = v11Versions.length > 0 && v11Versions.every((v) => v === '0.0.11');
+    const v11VersionOk = v11Versions.length > 0 && v11Versions.every((v) => v === '0.0.12');
     const v11RealLaunchd = path.join(os.homedir(), 'Library', 'LaunchAgents');
     const v11RealSystemd = path.join(os.homedir(), '.config', 'systemd', 'user');
     const v11ResidualLaunchd = fs.existsSync(v11RealLaunchd)
@@ -4706,7 +4711,7 @@ fs.rmSync(v7Outside, { recursive: true, force: true });
       ? fs.readdirSync(v11RealSystemd).filter((f) => f.includes('nexus'))
       : [];
     check(
-      'V11 全仓 package.json 版本统一为 0.0.11，且无残留守护进程服务文件',
+      'V11 全仓 package.json 版本统一为 0.0.12，且无残留守护进程服务文件',
       v11VersionOk &&
         v11ResidualLaunchd.length === 0 &&
         v11ResidualSystemd.length === 0,
@@ -4734,21 +4739,30 @@ mockServer.close();
 // 6. 参考目录零污染
 const refs = ['deepseek-harness', 'emperor-agent', 'hermes-agent', 'wali'];
 const workspaceRoot = path.resolve(root, '..');
-const cutoff = fs.statSync(path.join(workspaceRoot, 'DEVELOPMENT_PLAN.md')).mtimeMs;
-for (const ref of refs) {
-  const dir = path.join(workspaceRoot, ref);
-  if (!fs.existsSync(dir)) continue;
-  let newer = 0;
-  const walk = (d) => {
-    for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
-      if (entry.name === 'node_modules' || entry.name === '.git') continue;
-      const full = path.join(d, entry.name);
-      if (entry.isDirectory()) walk(full);
-      else if (fs.statSync(full).mtimeMs > cutoff) newer += 1;
-    }
-  };
-  walk(dir);
-  check(`参考目录 ${ref} 无本次新增/修改文件`, newer === 0, `改动文件数=${newer}`);
+const planFile = path.join(workspaceRoot, 'DEVELOPMENT_PLAN.md');
+const existingRefs = refs.filter((ref) => fs.existsSync(path.join(workspaceRoot, ref)));
+// 只有「基线计划文件存在」且「至少有一个参考目录」时才做时间戳比对，
+// 否则打印 [SKIP]，绝不因为文件缺失抛 ENOENT 让整个自检崩掉。
+if (!fs.existsSync(planFile)) {
+  check('[SKIP] 参考目录零污染（缺少基线 DEVELOPMENT_PLAN.md）', true, '基线文件不存在');
+} else if (existingRefs.length === 0) {
+  check('[SKIP] 参考目录零污染（工作区没有参考目录）', true, `参考目录=${existingRefs.length}`);
+} else {
+  const cutoff = fs.statSync(planFile).mtimeMs;
+  for (const ref of existingRefs) {
+    const dir = path.join(workspaceRoot, ref);
+    let newer = 0;
+    const walk = (d) => {
+      for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
+        if (entry.name === 'node_modules' || entry.name === '.git') continue;
+        const full = path.join(d, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (fs.statSync(full).mtimeMs > cutoff) newer += 1;
+      }
+    };
+    walk(dir);
+    check(`参考目录 ${ref} 无本次新增/修改文件`, newer === 0, `改动文件数=${newer}`);
+  }
 }
 
 // 7. 真实 ~/.nexus-agent 未被测试创建

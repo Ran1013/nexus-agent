@@ -22,11 +22,12 @@ import type {
 import {
   api,
   clearToken,
-  extractTokenFromHash,
+  consumeTokenFromLocation,
   openSessionStream,
   readToken,
   writeToken,
 } from '../api';
+import { isDesktopRuntime } from '../lib/desktop';
 
 export type NavKey = 'chat' | 'memory' | 'cron' | 'capabilities' | 'settings';
 
@@ -115,6 +116,8 @@ export interface AppState {
   bootError: string | null;
   hasToken: boolean;
   daemonVersion: string | null;
+  /** V12：是否运行在 Tauri 桌面宿主内（影响文案与外部链接行为）。 */
+  desktopMode: boolean;
 
   nav: NavKey;
   sessions: SessionSummary[];
@@ -445,6 +448,7 @@ export const useAppStore = create<AppState>((set, get) => {
     bootError: null,
     hasToken: false,
     daemonVersion: null,
+    desktopMode: false,
 
     nav: 'chat',
     sessions: [],
@@ -486,15 +490,15 @@ export const useAppStore = create<AppState>((set, get) => {
     cronEditingId: null,
 
     async bootstrap() {
-      const hashToken = extractTokenFromHash(window.location.hash);
-      if (hashToken) {
-        writeToken(hashToken);
-        window.history.replaceState(
-          null,
-          '',
-          `${window.location.pathname}${window.location.search}`,
-        );
-      }
+      // 桌面端通过 `#token=` 传参：取出后立刻清掉 hash，令牌不进历史记录。
+      const hashToken = consumeTokenFromLocation({
+        hash: window.location.hash,
+        pathname: window.location.pathname,
+        search: window.location.search,
+        replaceState: (data, unused, url) => window.history.replaceState(data, unused, url),
+      });
+      if (hashToken) writeToken(hashToken);
+      set({ desktopMode: isDesktopRuntime() });
       const token = readToken();
       if (!token) {
         set({ boot: 'need-token', hasToken: false });

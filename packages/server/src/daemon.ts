@@ -77,13 +77,25 @@ export function clearDaemonStopRequest(stateRoot: string): void {
  * （典型场景：守护进程由另一个用户 / 另一个沙箱会话启动）。
  * 此时绝不能当成「已退出」——否则 `nexus daemon stop` 会直接跳过停止，
  * 留下一个仍在监听端口的残留守护进程。
+ *
+ * Windows 行为（Node 侧与 POSIX 一致）：
+ * - 目标进程不存在 → 抛 `ESRCH` → 判定为已退出；
+ * - 目标进程存在但权限不足 → 抛 `EPERM` → 判定为存活；
+ * - 目标进程存在 → `process.kill(pid, 0)` 正常返回 → 存活。
+ *
+ * 非法 pid（<= 0 或非整数）一律判定为「不存活」，避免误探测进程组。
  */
 export function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
   } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM';
+    const code = (err as NodeJS.ErrnoException).code;
+    // 存在但无权发信号 = 仍存活
+    if (code === 'EPERM') return true;
+    // 不存在 = 已退出（Windows 与 POSIX 一致）
+    return false;
   }
 }
 

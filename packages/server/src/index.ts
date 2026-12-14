@@ -1,7 +1,7 @@
 import { serve } from '@hono/node-server';
 import { randomBytes } from 'node:crypto';
 
-import { HarnessHost } from '@nexus/core';
+import { HarnessHost, resolveStateRoot } from '@nexus/core';
 import type { PublicHttpClient } from '@nexus/core';
 import { createApp } from './app.js';
 import { clearDaemonInfo, clearDaemonStopRequest, isDaemonRunning, isDaemonStopRequested, readDaemonInfo, writeDaemonInfo } from './daemon.js';
@@ -44,8 +44,14 @@ export function resolvePortCandidates(options: { port?: number } = {}): number[]
 }
 
 export interface StartDaemonOptions {
-  stateRoot: string;
+  /**
+   * 状态根目录（`~/.nexus-agent`）。
+   *
+   * 省略时按 `NEXUS_HOME` 环境变量 → `~/.nexus-agent` 解析（见 `resolveStateRoot`）。
+   */
+  stateRoot?: string;
   port?: number;
+  /** Web 前端构建产物目录；省略时取环境变量 `NEXUS_STATIC_DIR`。 */
   staticDir?: string;
   host?: HarnessHost;
   version?: string;
@@ -54,6 +60,8 @@ export interface StartDaemonOptions {
    * 测试用它离线模拟搜索源错误；生产环境留空即可。
    */
   webHttpClient?: PublicHttpClient;
+  /** 是否处于桌面端模式（放行 Tauri Origin）。 */
+  desktopMode?: boolean;
 }
 
 export type DaemonServer = ReturnType<typeof serve>;
@@ -69,7 +77,9 @@ export interface RunningDaemon {
 
 /** 启动本地守护进程：绑定 127.0.0.1，写入 daemon.json 单实例锁。 */
 export async function startDaemon(options: StartDaemonOptions): Promise<RunningDaemon> {
-  const stateRoot = options.stateRoot;
+  const stateRoot = resolveStateRoot(options.stateRoot);
+  // V12：桌面端通过 `NEXUS_STATIC_DIR` 指定随包分发的 Web 静态资源目录。
+  const staticDir = options.staticDir ?? process.env['NEXUS_STATIC_DIR'];
   if (isDaemonRunning(stateRoot)) {
     const existing = readDaemonInfo(stateRoot);
     throw new Error(`守护进程已在运行（pid=${existing?.pid}, port=${existing?.port}）`);
@@ -87,9 +97,10 @@ export async function startDaemon(options: StartDaemonOptions): Promise<RunningD
         host,
         token,
         getPort: () => portState.port,
-        staticDir: options.staticDir,
+        staticDir,
         version: options.version,
         webHttpClient: options.webHttpClient,
+        desktopMode: options.desktopMode,
       });
       const server = serve({
         fetch: app.fetch,
@@ -171,14 +182,34 @@ function waitForListening(server: DaemonServer): Promise<void> {
 
 /** 直接以独立进程运行守护进程（`nexus daemon start`）。 */
 export async function runDaemonProcess(options: StartDaemonOptions): Promise<void> {
-  const daemon = await startDaemon(options);
+  const stateRoot = resolveStateRoot(options.stateRoot);
+  const daemon = await startDaemon({ ...options, stateRoot });
   // 启动前清掉可能残留的停止请求，避免新进程立刻退出
-  clearDaemonStopRequest(options.stateRoot);
+  clearDaemonStopRequest(stateRoot);
   process.stdout.write(
     `Nexus 守护进程已启动：http://127.0.0.1:${daemon.port}  (pid=${daemon.pid})\n`,
   );
+  let shuttingDown = false;
+  /**
+   * 优雅停机。
+   *
+   * 顺序固定：先关内核（cron / 通道 / MCP），再清理 `daemon.json` 与停止标记，
+   * 最后退出进程。即使关内核抛错，也必须保证 `daemon.json` 被删除，
+   * 否则下一次启动会误判「守护进程已在运行」。
+   */
   const shutdown = (): void => {
-    void daemon.close().then(() => process.exit(0));
+    if (shuttingDown) return;
+    shuttingDown = true;
+    void daemon
+      .close()
+      .catch((err: unknown) => {
+        process.stderr.write(`[nexus] 优雅停机失败：${(err as Error).message}\n`);
+      })
+      .finally(() => {
+        clearDaemonInfo(stateRoot);
+        clearDaemonStopRequest(stateRoot);
+        process.exit(0);
+      });
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
@@ -186,7 +217,7 @@ export async function runDaemonProcess(options: StartDaemonOptions): Promise<voi
   // 文件级停止通道：即使当前进程无权向守护进程发信号（EPERM），
   // `nexus daemon stop` 也能通过这个标记文件让它优雅退出，不留残留进程。
   const stopWatcher = setInterval(() => {
-    if (!isDaemonStopRequested(options.stateRoot)) return;
+    if (!isDaemonStopRequested(stateRoot)) return;
     clearInterval(stopWatcher);
     shutdown();
   }, 200);

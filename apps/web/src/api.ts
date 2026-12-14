@@ -128,6 +128,30 @@ export function extractTokenFromHash(hash: string): string | null {
   }
 }
 
+/** `consumeTokenFromLocation` 需要的最小位置信息（便于单测注入）。 */
+export interface HashTokenLocation {
+  hash: string;
+  pathname: string;
+  search: string;
+  /** 浏览器提供的 `history.replaceState`（测试里可省略）。 */
+  replaceState?: (data: unknown, unused: string, url: string) => void;
+}
+
+/**
+ * 从当前 URL 中取出访问令牌，并**立即把 hash 清掉**。
+ *
+ * 安全红线：访问令牌绝不能留在地址栏里——它会进入浏览器历史记录、被截图、
+ * 也会出现在用户的复制粘贴里。桌面端（Tauri）通过 `#token=` 传参时尤其要注意。
+ *
+ * 返回取到的令牌；没有令牌时返回 null（此时不改动 URL）。
+ */
+export function consumeTokenFromLocation(location: HashTokenLocation): string | null {
+  const token = extractTokenFromHash(location.hash);
+  if (!token) return null;
+  location.replaceState?.(null, '', `${location.pathname}${location.search}`);
+  return token;
+}
+
 function authHeaders(): Record<string, string> {
   const token = readToken();
   return token ? { Authorization: `Bearer ${token}` } : {};

@@ -1,12 +1,14 @@
 import { useState } from 'react';
 import { KeyRound, Loader2 } from 'lucide-react';
 import { useAppStore } from '../store/appStore';
+import { openExternalUrl } from '../lib/desktop';
 import { Button } from './ui';
 
 export function TokenGate() {
   const signIn = useAppStore((s) => s.signIn);
   const bootError = useAppStore((s) => s.bootError);
   const daemonVersion = useAppStore((s) => s.daemonVersion);
+  const desktopMode = useAppStore((s) => s.desktopMode);
   const [value, setValue] = useState('');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -75,12 +77,26 @@ export function TokenGate() {
 
         <div className="mt-5 space-y-1.5 rounded-lg p-3 text-xs muted" style={{ background: 'var(--app-panel-2)' }}>
           <p className="font-medium">令牌获取方式</p>
-          <p>1. 终端运行 <code>nexus daemon start</code>，日志中会打印令牌。</p>
+          {desktopMode ? (
+            <p>桌面客户端会自动连接本机引擎；若出现此页，说明本地引擎尚未就绪，请稍候重试。</p>
+          ) : (
+            <p>1. 终端运行 <code>nexus daemon start</code>，日志中会打印令牌。</p>
+          )}
           <p>
             2. 或直接打开{' '}
             <code>http://127.0.0.1:3721/#token=&lt;token&gt;</code> 完成握手。
           </p>
           <p>3. 守护进程运行于 127.0.0.1:3721{daemonVersion ? `（版本 ${daemonVersion}）` : ''}。</p>
+          <button
+            type="button"
+            className="text-xs underline"
+            style={{ color: 'var(--app-accent)' }}
+            onClick={() => {
+              openExternalUrl(window.location.origin);
+            }}
+          >
+            在浏览器中打开本机引擎
+          </button>
         </div>
       </div>
     </div>

@@ -55,6 +55,14 @@ export interface AppOptions {
   staticDir?: string;
   version?: string;
   /**
+   * 额外允许的 Origin（与 `NEXUS_EXTRA_ORIGINS` 合并）。
+   *
+   * V12：桌面端通过环境变量 `NEXUS_DESKTOP_MODE=1` 放行 Tauri 的 Origin。
+   */
+  extraOrigins?: string[];
+  /** 是否处于桌面端模式（放行 Tauri Origin）。 */
+  desktopMode?: boolean;
+  /**
    * 注入的公网 HTTP 客户端（仅 `POST /api/web-tools/test` 使用）。
    * 测试用它离线模拟 401 / 500 等错误状态码；生产环境留空即可。
    */
@@ -187,11 +195,18 @@ export function createApp(options: AppOptions): Hono {
   const app = new Hono();
   const { host } = options;
 
+  /**
+   * 健康探针。
+   *
+   * V12：桌面端（Rust 宿主）用它判断本地引擎是否就绪，因此必须包含 `port`；
+   * **绝不返回 token**（探针不需要鉴权，不能泄露访问令牌）。
+   */
   app.get('/api/health', (c) =>
     c.json({
       ok: true as const,
       version: options.version ?? '1.0.0',
       pid: process.pid,
+      port: options.getPort(),
       startedAt: new Date().toISOString(),
     }),
   );
@@ -250,7 +265,16 @@ export function createApp(options: AppOptions): Hono {
     }
   });
 
-  app.use('/api/*', createAuthMiddleware({ token: options.token, getPort: options.getPort }));
+  app.use(
+    '/api/*',
+    createAuthMiddleware({
+      token: options.token,
+      getPort: options.getPort,
+      extraOrigins: options.extraOrigins,
+      desktopMode: options.desktopMode,
+      env: process.env,
+    }),
+  );
   /* --------------------------- 会话 --------------------------- */
 
   app.get('/api/sessions', (c) => c.json(host.listSessionSummaries()));
