@@ -163,6 +163,17 @@ pub fn run() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("Nexus Agent 桌面客户端启动失败");
+        .build(tauri::generate_context!())
+        .expect("Nexus Agent 桌面客户端构建失败")
+        .run(|handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                let state = handle.state::<AppState>();
+                state.quitting.store(true, Ordering::SeqCst);
+                let mut manager = match state.daemon.lock() {
+                    Ok(manager) => manager,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                manager.shutdown();
+            }
+        });
 }

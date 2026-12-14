@@ -243,16 +243,26 @@ impl DaemonManager {
         let mut candidates: Vec<(PathBuf, Vec<String>)> = Vec::new();
 
         let triple = current_target_triple();
-        let binary_name = if cfg!(windows) {
+        // Tauri 2.0 打包 externalBin 时会去掉 `-<target-triple>` 后缀，
+        // 把二进制直接放在主程序同级目录（macOS: `nexus-daemon`，Windows: `nexus-daemon.exe`）；
+        // 未打包的本地 target 运行则可能保留 triple 后缀，这里按优先级依次查找。
+        let bundled_name = if cfg!(windows) {
+            "nexus-daemon.exe".to_string()
+        } else {
+            "nexus-daemon".to_string()
+        };
+        let triple_name = if cfg!(windows) {
             format!("nexus-daemon-{triple}.exe")
         } else {
             format!("nexus-daemon-{triple}")
         };
         if let Ok(current) = std::env::current_exe() {
             if let Some(dir) = current.parent() {
-                let candidate = dir.join(&binary_name);
-                if candidate.exists() {
-                    candidates.push((candidate, Vec::new()));
+                for name in [&bundled_name, &triple_name] {
+                    let candidate = dir.join(name);
+                    if candidate.exists() {
+                        candidates.push((candidate, Vec::new()));
+                    }
                 }
             }
         }

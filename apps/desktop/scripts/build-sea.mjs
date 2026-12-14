@@ -14,7 +14,7 @@
  * 说明：本脚本**不属于离线门禁**（需要 npx 下载 postject），
  * 只在打包安装包（`pnpm --filter @nexus/desktop run build:sea`）时执行。
  */
-import { execFileSync, execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -94,28 +94,36 @@ function main() {
   fs.copyFileSync(process.execPath, binaryPath);
   if (process.platform !== 'win32') fs.chmodSync(binaryPath, 0o755);
 
+  if (process.platform === 'darwin') {
+    // macOS：注入 SEA blob 前必须先移除原有签名，否则 postject 会破坏 Mach-O 签名结构。
+    run('codesign', ['--remove-signature', binaryPath]);
+  }
+
   console.log(`[build-sea] 注入 blob → ${path.relative(appRoot, binaryPath)}`);
   // postject 通过 npx 临时获取：使用仓库内的缓存目录，避免依赖用户 home 下的 npm 缓存。
   const npmCache = path.resolve(appRoot, '..', '..', '.npm-cache');
   fs.mkdirSync(npmCache, { recursive: true });
-  run(
-    'npx',
-    [
-      '--yes',
-      'postject@1.0.0-alpha.6',
-      binaryPath,
-      'NODE_SEA_BLOB',
-      blobPath,
-      '--sentinel-fuse',
-      SENTINEL_FUSE,
-    ],
-    { env: { ...process.env, npm_config_cache: npmCache } },
-  );
+  const postjectArgs = [
+    '--yes',
+    'postject@1.0.0-alpha.6',
+    binaryPath,
+    'NODE_SEA_BLOB',
+    blobPath,
+    '--sentinel-fuse',
+    SENTINEL_FUSE,
+  ];
+  if (process.platform === 'darwin') {
+    // macOS Node 22 SEA 强制要求指定 Mach-O 段名为 NODE_SEA，否则运行时找不到注入的脚本。
+    postjectArgs.push('--macho-segment-name', 'NODE_SEA');
+  }
+  run(process.platform === 'win32' ? 'npx.cmd' : 'npx', postjectArgs, {
+    env: { ...process.env, npm_config_cache: npmCache },
+    shell: process.platform === 'win32',
+  });
 
   if (process.platform === 'darwin') {
-    // 注入会破坏原签名，必须先摘掉再重新做一次临时（ad-hoc）签名。
-    execSync(`codesign --remove-signature "${binaryPath}"`, { stdio: 'inherit' });
-    execSync(`codesign --sign - "${binaryPath}"`, { stdio: 'inherit' });
+    // 注入完成后做临时（ad-hoc）签名，确保 Apple Silicon / Gatekeeper 可执行。
+    run('codesign', ['--sign', '-', binaryPath]);
   }
 
   const smoke = execFileSync(binaryPath, ['--version'], { encoding: 'utf8' });

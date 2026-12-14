@@ -9,6 +9,8 @@ jobs:
   desktop:
     name: 桌面安装包 (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -16,12 +18,15 @@ jobs:
           - label: macOS (Apple Silicon)
             os: macos-latest
             target: aarch64-apple-darwin
+            bundle: dmg
           - label: macOS (Intel)
             os: macos-13
             target: x86_64-apple-darwin
+            bundle: dmg
           - label: Windows (x64)
             os: windows-latest
             target: x86_64-pc-windows-msvc
+            bundle: nsis
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -61,7 +66,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: apps/desktop
-          args: --target ${{ matrix.target }}
+          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundle }}
           tagName: ${{ github.ref_name }}
           releaseName: Nexus Agent ${{ github.ref_name }}
           releaseDraft: true
