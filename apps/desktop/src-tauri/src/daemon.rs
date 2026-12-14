@@ -177,10 +177,10 @@ impl DaemonManager {
                 }
                 Err(message) => {
                     last_error = message;
-                    // 首个候选（打包好的独立可执行文件）启动即退出时，
-                    // 继续尝试下一个候选（开发态 node + 单文件 bundle）。
+                    // 首个候选（打包好的独立可执行文件）没能起来时，
+                    // 必须先回收它已经拉起的子进程，否则会留下孤儿进程。
+                    self.terminate_child();
                     self.owned = false;
-                    self.child = None;
                     if index + 1 == candidates.len() {
                         break;
                     }
@@ -257,16 +257,31 @@ impl DaemonManager {
             }
         }
 
+        // 开发态回退：单文件 bundle（`dist/nexus-daemon.cjs`）。
+        // 依次尝试「可执行文件同级目录」与「编译期清单目录」——
+        // 前者覆盖「把 bundle 随应用一起分发」的场景，后者覆盖开发态。
+        let mut bundle_paths: Vec<PathBuf> = Vec::new();
+        if let Ok(current) = std::env::current_exe() {
+            if let Some(dir) = current.parent() {
+                bundle_paths.push(dir.join("nexus-daemon.cjs"));
+                bundle_paths.push(dir.join("resources").join("nexus-daemon.cjs"));
+            }
+        }
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let bundle = manifest_dir
-            .parent()
-            .map(|root| root.join("dist").join("nexus-daemon.cjs"))
-            .unwrap_or_else(|| manifest_dir.join("dist").join("nexus-daemon.cjs"));
-        if bundle.exists() {
-            candidates.push((
-                PathBuf::from("node"),
-                vec![bundle.to_string_lossy().to_string()],
-            ));
+        bundle_paths.push(
+            manifest_dir
+                .parent()
+                .map(|root| root.join("dist").join("nexus-daemon.cjs"))
+                .unwrap_or_else(|| manifest_dir.join("dist").join("nexus-daemon.cjs")),
+        );
+        for bundle in bundle_paths {
+            if bundle.exists() {
+                candidates.push((
+                    PathBuf::from("node"),
+                    vec![bundle.to_string_lossy().to_string()],
+                ));
+                break;
+            }
         }
 
         candidates
@@ -294,6 +309,14 @@ impl DaemonManager {
             std::thread::sleep(POLL_INTERVAL);
         }
         Err("等待本地引擎就绪超时".to_string())
+    }
+
+    /// 强制回收子进程（保证不留下孤儿进程）。
+    fn terminate_child(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     /// 优雅停机。
@@ -326,10 +349,7 @@ impl DaemonManager {
             std::thread::sleep(Duration::from_millis(50));
         }
 
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.terminate_child();
         self.owned = false;
         self.port = None;
         self.token = None;
@@ -475,5 +495,25 @@ mod tests {
     fn windows_creation_flag_is_no_window() {
         // CREATE_NO_WINDOW 的取值是 Windows API 约定的常量。
         assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
+    }
+
+    #[test]
+    fn sidecar_candidates_provide_node_fallback_when_bundle_exists() {
+        let manager = DaemonManager::new(PathBuf::from("/tmp/state"), PathBuf::from("/tmp/web"));
+        let candidates = manager.sidecar_candidates();
+        let has_node_fallback = candidates.iter().any(|(program, args)| {
+            program == Path::new("node")
+                && args
+                    .first()
+                    .map(|arg| arg.ends_with("nexus-daemon.cjs"))
+                    .unwrap_or(false)
+        });
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let bundle_exists = manifest_dir
+            .parent()
+            .map(|root| root.join("dist").join("nexus-daemon.cjs").exists())
+            .unwrap_or(false);
+        // 开发态存在单文件 bundle 时，必须提供「node + bundle」回退。
+        assert_eq!(has_node_fallback, bundle_exists);
     }
 }
