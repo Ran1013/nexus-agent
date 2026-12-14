@@ -4623,7 +4623,7 @@ fs.rmSync(v7Outside, { recursive: true, force: true });
       v11Readme.includes('```mermaid') &&
       v11Readme.includes('docker compose up') &&
       v11Readme.includes('nexus daemon install') &&
-      v11Readme.includes('V1–V11');
+      v11Readme.includes('V1–V12');
     check(
       'V11 README.md 存在且包含架构图与 Docker / 守护进程部署说明',
       v11ReadmeOk,

@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: ['main', 'master']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: 门禁 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+
+      - name: 安装 pnpm
+        run: |
+          corepack enable
+          corepack prepare pnpm@12.18.0 --activate
+
+      - name: 安装依赖
+        # 说明：仓库的 pnpm-lock.yaml 只记录 pnpm 自身（不锁依赖树），
+        # 因此不能使用 --frozen-lockfile；与 Dockerfile 保持同一安装口径。
+        # esbuild / protobufjs 需要执行安装脚本生成平台二进制，必须显式放行。
+        run: pnpm install --no-frozen-lockfile --allow-build=esbuild --allow-build=protobufjs
+
+      - name: 构建
+        run: pnpm run build
+
+      - name: 类型检查
+        run: pnpm run typecheck
+
+      - name: 单元测试
+        run: pnpm run test
+
+      - name: 交付自检
+        run: node scripts/verify-delivery.mjs

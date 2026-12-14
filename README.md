@@ -430,7 +430,71 @@ nexus daemon uninstall
 | 本地接口 | Bearer Token + `Origin` 同源校验，防 DNS Rebinding 与本地网页 CSRF |
 | 内容安全 | `MemoryGuard` 拦截明文密钥与提示注入；技能导出强制附件下载 + `nosniff` |
 
-## 9. V1–V11 能力矩阵
+## 9. V12：Tauri 2.0 跨平台桌面客户端（macOS / Windows）
+
+`apps/desktop` 在既有 `packages/server` + `apps/web` 之上封装了一层 **Tauri 2.0 Rust 宿主**，
+产出可独立安装、双击即用的桌面客户端。用户电脑**无需预装 Node.js 或 pnpm**。
+
+### 9.1 下载安装包
+
+| 平台 | 产物 | 说明 |
+| :--- | :--- | :--- |
+| macOS（Apple Silicon） | `Nexus Agent_<version>_aarch64.dmg` | 拖入「应用程序」即可 |
+| macOS（Intel） | `Nexus Agent_<version>_x64.dmg` | 同上 |
+| Windows（x64） | `Nexus Agent_<version>_x64-setup.exe` | NSIS 安装包，当前用户模式，无需管理员权限 |
+
+安装包由 `.github/workflows/desktop-release.yml` 在 `v*` tag 推送时自动构建并上传 Release。
+
+### 9.2 本地调试与打包
+
+```bash
+# 依赖：Node 22+、pnpm、Rust stable（macOS 需 Xcode Command Line Tools）
+pnpm install
+pnpm run build                      # 构建 Web 前端 + 单文件 Sidecar
+
+# 开发调试（Rust 宿主 + 本地 Sidecar 热更新）
+pnpm --filter @nexus/desktop run tauri:dev
+
+# 打包当前平台的安装包
+pnpm --filter @nexus/desktop run build:sea    # 生成独立可执行 Sidecar（Node 22 SEA）
+pnpm --filter @nexus/desktop run tauri:build  # 产出 .dmg / .exe
+```
+
+`build:sea` 会把 `apps/desktop/dist/nexus-daemon.cjs` 打成**独立可执行文件**
+（`src-tauri/binaries/nexus-daemon-<target-triple>`），随安装包分发，用户机器无需安装 Node.js。
+macOS 下该步骤会自动做一次临时签名（ad-hoc），Windows 下无需额外操作。
+
+### 9.3 与 CLI 共享同一份数据
+
+桌面端**不是另一套数据**：它与 `nexus` CLI、`launchd` / `systemd` 守护进程共用同一个状态根目录。
+
+- 默认：`~/.nexus-agent`（Windows 为 `%USERPROFILE%\.nexus-agent`）
+- 可用环境变量 `NEXUS_HOME` 覆盖（桌面端与 CLI 行为一致）
+- 桌面端拉起 Sidecar 时会显式注入 `NEXUS_HOME`，因此两边看到的会话、记忆、技能、Cron 完全一致
+
+### 9.4 生命周期与托盘
+
+| 场景 | 行为 |
+| :--- | :--- |
+| 关闭主窗口 | 默认**最小化到系统托盘**（不退出），保证 Cron 定时任务与飞书渠道持续在线 |
+| 托盘菜单 | 显示主窗口 / 在浏览器中打开 / 重启本地引擎 / 打开数据目录 / 退出 Nexus Agent |
+| 已存在外部守护进程 | 桌面端自动探测 `/api/health` 并**复用**，退出时**不会**误杀用户的 CLI / launchd 守护进程 |
+| 桌面端自己拉起的 Sidecar | 退出时先写 `daemon.stop` 请求优雅停机（最多等 3 秒），超时再强制回收子进程，零孤儿进程 |
+
+### 9.5 跨平台细节
+
+- **macOS**：拉起 Sidecar 前通过登录 shell（`$SHELL -lc`）补全 `PATH`（2 秒超时），
+  并合并 `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin` 兜底，
+  避免 `.app` 启动后 Agent 调用 `git` / `node` / `python3` 报「找不到命令」。
+- **Windows**：拉起 Sidecar 时设置 `CREATE_NO_WINDOW`（`0x08000000`），彻底杜绝弹出黑色控制台窗口；
+  发行版二进制使用 `windows_subsystem = "windows"`，同样不弹黑框。
+- **同源加载**：主窗口直接导航到 `http://127.0.0.1:<port>/#token=<token>`，
+  完整复用 `apps/web/dist` 的同源接口与 SSE，规避 `tauri://localhost` 的跨端 CORS / Cookie 差异；
+  令牌在前端读取后立刻从地址栏清除，不会进入浏览器历史记录或截图。
+- **启动过渡页**：Tauri 内置零外链启动页（`apps/desktop/splash/index.html`）秒开展示引擎状态，
+  启动失败时给出可读原因与「重试启动」按钮。
+
+## 10. V1–V12 能力矩阵
 
 | 版本 | 主题 | 关键能力 |
 | :--- | :--- | :--- |
@@ -445,8 +509,9 @@ nexus daemon uninstall
 | V9 | 浏览器与子任务 | 纯 TS CDP 浏览器引擎与 SSRF 守卫 / 后台并行子任务与 worktree 隔离 |
 | V10 | 主动巡检与可观测 | Cron 运行历史与重试 / HMAC 入站 Webhook / 上下文 Token 水位与压缩 / 记忆冲突检测与标签 |
 | V11 | 技能工作台与生产部署 | 技能插件可视化工作台 + 内置模板库 + 插件可观测面板 + 首次启动引导向导 + launchd/systemd 安装器 + Docker 容器化 + 生产级文档 |
+| V12 | 跨平台桌面客户端 | Tauri 2.0 Rust 宿主 + 单文件 Sidecar（Node SEA）+ 系统托盘与优雅停机 + macOS/Windows 双端安装包 + 双端 CI |
 
-## 10. 测试与状态隔离
+## 11. 测试与状态隔离
 
 - 全部测试使用 `os.tmpdir()` 下的临时目录作为 `stateRoot`，**不会**写入真实的 `~/.nexus-agent`
 - 单元测试覆盖：密钥加解密、日志崩溃自愈与投影一致性、两种协议的真实 SSE 流式解析与取消、
@@ -462,6 +527,9 @@ pnpm run build && pnpm run typecheck && pnpm run test && node scripts/verify-del
 `scripts/verify-delivery.mjs` 是**全离线**交付自检：它会拉起真实守护进程与本地 mock 模型，
 逐项验证 Web 静态托管、Bearer 鉴权、Origin 校验、记忆草稿闭环、密钥密文落盘、
 V11 技能工作台 API 与模板安装、插件摘要、守护进程服务生成器、Docker 配置与文档完整性，
+V12 桌面端门禁（Sidecar 单文件冒烟、静态资源同步、`tauri.conf.json` 配置、Windows 防黑框与
+`daemon.stop` 优雅停机、启动页零外链、双端工作流矩阵、桌面端源码零占位实现、
+可选的 `cargo test --offline`），
 并确认四个参考仓库零改动、真实 `~/.nexus-agent` 未被创建。
 
 ```bash
