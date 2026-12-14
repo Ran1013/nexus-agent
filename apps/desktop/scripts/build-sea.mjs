@@ -95,15 +95,22 @@ function main() {
   if (process.platform !== 'win32') fs.chmodSync(binaryPath, 0o755);
 
   console.log(`[build-sea] 注入 blob → ${path.relative(appRoot, binaryPath)}`);
-  run('npx', [
-    '--yes',
-    'postject@1.0.0-alpha.6',
-    binaryPath,
-    'NODE_SEA_BLOB',
-    blobPath,
-    '--sentinel-fuse',
-    SENTINEL_FUSE,
-  ]);
+  // postject 通过 npx 临时获取：使用仓库内的缓存目录，避免依赖用户 home 下的 npm 缓存。
+  const npmCache = path.resolve(appRoot, '..', '..', '.npm-cache');
+  fs.mkdirSync(npmCache, { recursive: true });
+  run(
+    'npx',
+    [
+      '--yes',
+      'postject@1.0.0-alpha.6',
+      binaryPath,
+      'NODE_SEA_BLOB',
+      blobPath,
+      '--sentinel-fuse',
+      SENTINEL_FUSE,
+    ],
+    { env: { ...process.env, npm_config_cache: npmCache } },
+  );
 
   if (process.platform === 'darwin') {
     // 注入会破坏原签名，必须先摘掉再重新做一次临时（ad-hoc）签名。

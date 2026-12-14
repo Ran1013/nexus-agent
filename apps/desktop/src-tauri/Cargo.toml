@@ -1,0 +1,36 @@
+[package]
+name = "nexus-desktop"
+version = "0.0.12"
+description = "Nexus Agent 桌面客户端（Tauri 2.0）"
+authors = ["Nexus Agent"]
+# edition 2024 → resolver v3 → Cargo 启用 MSRV 感知解析：
+# 自动挑选 rust-version 兼容的依赖版本，避免拉到要求 Rust 1.92+ 的新版 Tauri。
+edition = "2024"
+rust-version = "1.90"
+
+[lib]
+name = "nexus_desktop"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+# 与 tauri 同一条 2.x 版本线（2.8+ 要求 Rust 1.92，锁定在 2.6 线）。
+tauri-build = { version = "=2.6.3", features = [] }
+
+[dependencies]
+# tray-icon：系统托盘（关闭主窗口后仍保持后台任务在线）。
+tauri = { version = "=2.11.6", features = ["tray-icon"] }
+# Tauri 运行时家族必须与 tauri 主 crate 保持同一条版本线：
+# 混用（例如 tauri 2.11 + tauri-runtime 2.12）会直接编译失败。
+# 这里显式锁定运行时版本，保证重新解析依赖时不会拉回不兼容的组合。
+tauri-runtime = "=2.11.3"
+tauri-runtime-wry = "=2.11.4"
+tauri-utils = "=2.10.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

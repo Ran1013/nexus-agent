@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Nexus Agent</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0b1220;
+        --panel: #131c2e;
+        --text: #e6edf7;
+        --muted: #93a4bd;
+        --accent: #38bdf8;
+        --warm: #f59e0b;
+        --danger: #f87171;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+      }
+      body {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: radial-gradient(circle at 50% 0%, #1b2740 0%, var(--bg) 70%);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
+          'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+      }
+      .card {
+        width: min(420px, calc(100vw - 48px));
+        padding: 32px;
+        border-radius: 18px;
+        background: var(--panel);
+        border: 1px solid rgba(148, 178, 220, 0.16);
+        box-shadow: 0 20px 60px rgba(3, 8, 20, 0.55);
+        text-align: center;
+      }
+      .logo {
+        width: 76px;
+        height: 76px;
+        margin: 0 auto 18px;
+        border-radius: 20px;
+        background: linear-gradient(160deg, #1e293b, #0b1220);
+        border: 1px solid rgba(148, 178, 220, 0.22);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 34px;
+        font-weight: 700;
+        color: var(--accent);
+        position: relative;
+      }
+      .logo::after {
+        content: '';
+        position: absolute;
+        top: 14px;
+        right: 14px;
+        width: 14px;
+        height: 14px;
+        border-radius: 50%;
+        background: var(--warm);
+      }
+      h1 {
+        margin: 0 0 6px;
+        font-size: 17px;
+        font-weight: 600;
+      }
+      .status {
+        margin: 0;
+        font-size: 13px;
+        color: var(--muted);
+        min-height: 20px;
+      }
+      .status.error {
+        color: var(--danger);
+        white-space: pre-wrap;
+        text-align: left;
+      }
+      .bar {
+        margin: 22px auto 0;
+        height: 4px;
+        width: 100%;
+        border-radius: 999px;
+        background: rgba(148, 178, 220, 0.16);
+        overflow: hidden;
+      }
+      .bar > i {
+        display: block;
+        height: 100%;
+        width: 35%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, var(--accent), var(--warm));
+        animation: slide 1.1s ease-in-out infinite;
+      }
+      @keyframes slide {
+        0% {
+          transform: translateX(-100%);
+        }
+        100% {
+          transform: translateX(320%);
+        }
+      }
+      .hint {
+        margin: 18px 0 0;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      button {
+        margin-top: 18px;
+        padding: 9px 18px;
+        border-radius: 10px;
+        border: 1px solid rgba(56, 189, 248, 0.45);
+        background: rgba(56, 189, 248, 0.14);
+        color: var(--accent);
+        font-size: 13px;
+        cursor: pointer;
+      }
+      button:hover {
+        background: rgba(56, 189, 248, 0.24);
+      }
+      button[hidden] {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <div class="logo">N</div>
+      <h1>Nexus Agent</h1>
+      <p class="status" id="status">正在启动本地引擎…</p>
+      <div class="bar" id="bar"><i></i></div>
+      <p class="hint">本地引擎就绪后将自动进入控制台；关闭窗口会最小化到系统托盘。</p>
+      <button id="retry" hidden>重试启动</button>
+    </main>
+    <script>
+      (function () {
+        var statusEl = document.getElementById('status');
+        var barEl = document.getElementById('bar');
+        var retryEl = document.getElementById('retry');
+
+        function invoke(command, args) {
+          var internals = window.__TAURI_INTERNALS__;
+          if (!internals || typeof internals.invoke !== 'function') {
+            return Promise.reject(new Error('Tauri 运行时不可用'));
+          }
+          return internals.invoke(command, args || {});
+        }
+
+        function render(state) {
+          if (!state) return;
+          if (state.status === 'ready') {
+            statusEl.className = 'status';
+            statusEl.textContent = state.message || '本地引擎已就绪';
+            barEl.hidden = true;
+            return;
+          }
+          if (state.status === 'error') {
+            statusEl.className = 'status error';
+            statusEl.textContent = state.message || '本地引擎启动失败';
+            barEl.hidden = true;
+            retryEl.hidden = false;
+            return;
+          }
+          statusEl.className = 'status';
+          statusEl.textContent = state.message || '正在启动本地引擎…';
+        }
+
+        function poll() {
+          invoke('get_bootstrap_status')
+            .then(render)
+            .catch(function (err) {
+              statusEl.className = 'status error';
+              statusEl.textContent = '无法读取启动状态：' + (err && err.message ? err.message : err);
+              barEl.hidden = true;
+              retryEl.hidden = false;
+            });
+        }
+
+        retryEl.addEventListener('click', function () {
+          retryEl.hidden = true;
+          barEl.hidden = false;
+          statusEl.className = 'status';
+          statusEl.textContent = '正在重试启动本地引擎…';
+          invoke('retry_start_daemon')
+            .then(render)
+            .catch(function (err) {
+              statusEl.className = 'status error';
+              statusEl.textContent = '重试失败：' + (err && err.message ? err.message : err);
+              retryEl.hidden = false;
+            });
+        });
+
+        poll();
+        setInterval(poll, 600);
+      })();
+    </script>
+  </body>
+</html>

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "主窗口最小权限集合：仅开放 Tauri 核心默认能力。Sidecar 由 Rust 宿主直接拉起，不需要 shell 执行权限。",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}
