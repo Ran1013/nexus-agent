@@ -4,9 +4,18 @@ import path from 'node:path';
 /**
  * 全局状态根目录解析：优先 `NEXUS_HOME` 环境变量，其次 `~/.nexus-agent`。
  * 所有核心类都允许显式传入 stateRoot 以便测试隔离。
+ *
+ * 注意：空字符串等价于「未设置」（否则 `path.resolve('')` 会把当前工作目录
+ * 当成状态根目录，桌面端在变量缺失时会把数据写进安装目录）。
  */
 export function resolveStateRoot(explicit?: string): string {
-  const raw = explicit ?? process.env['NEXUS_HOME'] ?? path.join(homedir(), '.nexus-agent');
+  const fromEnv = process.env['NEXUS_HOME'];
+  const raw =
+    explicit && explicit.trim().length > 0
+      ? explicit
+      : fromEnv && fromEnv.trim().length > 0
+        ? fromEnv
+        : path.join(homedir(), '.nexus-agent');
   return path.resolve(raw);
 }
 
